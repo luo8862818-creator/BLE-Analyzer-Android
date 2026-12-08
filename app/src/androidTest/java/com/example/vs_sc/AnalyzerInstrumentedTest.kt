@@ -1,0 +1,128 @@
+package com.example.vs_sc
+
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.vs_sc.data.ble.AdStructureParser
+import com.example.vs_sc.data.ble.Advertisement
+import com.example.vs_sc.data.ble.hex
+import com.example.vs_sc.data.history.ExportFormat
+import com.example.vs_sc.data.history.PacketExport
+import com.example.vs_sc.data.protocol.ProtocolDecoder
+import com.example.vs_sc.domain.CapturedPacket
+import com.example.vs_sc.domain.DiscoveredDevice
+import com.example.vs_sc.domain.TargetSession
+import com.example.vs_sc.ui.LiveDataScreen
+import com.example.vs_sc.ui.ProtocolDebugScreen
+import com.example.vs_sc.ui.theme.Vs_scTheme
+import org.json.JSONArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.StringWriter
+
+@RunWith(AndroidJUnit4::class)
+class AnalyzerInstrumentedTest {
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private val raw = "02 01 06 05 09 53 43 30 32 13 FF 56 53 02 14 01 00 06 3D A6 85 AE AA 18 DC 0F 00 0F 02"
+    private val ad = Advertisement(
+        "01:02:03:04:05:06", -51, 1_700_000_000_000, 100,
+        raw.split(" ").map { it.toInt(16).toByte() }.toByteArray(),
+    )
+    private val result = ProtocolDecoder.decode("SC02", AdStructureParser.parse(ad.raw))
+    private val packet = CapturedPacket(1, ad, "SC02", result)
+    private val target = TargetSession(
+        DiscoveredDevice(ad.address, "SC02", ad.rssi, ad.receivedAtMillis, 1, "VS", 2),
+        history = listOf(packet), received = 1, success = 1, fresh = true,
+    )
+
+    @Test
+    fun liveScreenDisplaysSelectionAndDecodedSample() {
+        show { LiveDataScreen(target, {}, {}) }
+        compose.onNodeWithText(ad.address).assertIsDisplayed()
+        compose.onNodeWithText("接收中").assertIsDisplayed()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("33.3 ℃"))
+        compose.onNodeWithText("33.3 ℃").assertIsDisplayed()
+    }
+
+    @Test
+    fun debuggerDisplaysRawAndTemperatureFormula() {
+        show { ProtocolDebugScreen(target, 200, {}, {}, {}) }
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("原始广播数据（29 字节）"))
+        compose.onNodeWithText(raw).assertIsDisplayed()
+        val formula = "133 / 10.0 + 20 = 33.3 ℃"
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText(formula, substring = true))
+        compose.onNodeWithText(formula, substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun liveScreenClearsExpiredValues() {
+        show { LiveDataScreen(target.copy(fresh = false), {}, {}) }
+        compose.onNodeWithText("暂时未收到广播").assertIsDisplayed()
+        compose.onNodeWithText("33.3 ℃").assertDoesNotExist()
+    }
+
+    @Test
+    fun liveScreenShowsAlarmWhileRetainingLastTelemetry() {
+        val alarm = alarmPacket()
+        show { LiveDataScreen(target.copy(history = listOf(alarm), liveTelemetry = packet), {}, {}) }
+        compose.onNodeWithText("接收中").assertIsDisplayed()
+        compose.onNodeWithText("报警数据广播").assertIsDisplayed()
+        compose.onNodeWithText("跌倒").assertIsDisplayed()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("33.3 ℃"))
+        compose.onNodeWithText("33.3 ℃").assertIsDisplayed()
+        compose.onNodeWithText("未找到厂商", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun debuggerDisplaysAlarmProtocolAndScreenshotFieldValues() {
+        show { ProtocolDebugScreen(target.copy(history = listOf(alarmPacket())), 200, {}, {}, {}) }
+        compose.onNodeWithText("报警数据广播（协议 0x02）").assertIsDisplayed()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("报警标志位", substring = true))
+        compose.onNodeWithText("跌倒").assertIsDisplayed()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("2234"))
+        compose.onNodeWithText("2234").assertIsDisplayed()
+    }
+
+    private fun alarmPacket(): CapturedPacket {
+        val raw = "02 01 06 05 09 53 43 30 32 03 03 53 43 11 16 53 43 02 01 00 06 3D 00 01 00 7A 08 BA FF FF FF"
+        val alarm = ad.copy(
+            receivedAtMillis = ad.receivedAtMillis + 1,
+            raw = raw.split(" ").map { it.toInt(16).toByte() }.toByteArray().copyOf(62),
+        )
+        return CapturedPacket(2, alarm, "SC02", ProtocolDecoder.decode("SC02", AdStructureParser.parse(alarm.raw)))
+    }
+
+    private fun show(content: @Composable () -> Unit) {
+        compose.setContent { Vs_scTheme(content) }
+    }
+
+    @Test
+    fun jsonExportIncludesRawDiagnosticsAndFieldTrace() {
+        val output = StringWriter()
+        PacketExport.write(output, listOf(packet), ExportFormat.JSON)
+        val record = JSONArray(output.toString()).getJSONObject(0)
+        assertEquals(ad.address, record.getString("address"))
+        assertEquals(ad.rssi, record.getInt("rssiDbm"))
+        assertEquals("2023-11-14T22:13:20.000Z", record.getString("timeUtc"))
+        assertEquals(ad.raw.hex(), record.getString("rawHex"))
+        assertEquals(2, record.getInt("protocol"))
+        assertTrue(record.getJSONArray("warnings").getString(0).contains("不一致"))
+        assertEquals(0, record.getJSONArray("errors").length())
+        val fields = record.getJSONArray("fields")
+        val temperature = (0 until fields.length()).map(fields::getJSONObject)
+            .single { it.getString("name") == "温度" }
+        assertEquals(6, temperature.getInt("offset"))
+        assertEquals("85 AE", temperature.getString("rawHex"))
+        assertEquals("33.3 ℃", temperature.getString("value"))
+    }
+}

@@ -1,0 +1,215 @@
+package com.example.vs_sc.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedIconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.vs_sc.domain.AnalyzerState
+import com.example.vs_sc.domain.DiscoveredDevice
+
+private val deviceTabs = listOf(Mark.Bluetooth to "设备列表", Mark.Clock to "历史设备")
+
+@Composable
+internal fun DeviceListScreen(
+    state: AnalyzerState,
+    startScan: () -> Unit,
+    stopScan: () -> Unit,
+    select: (String) -> Unit,
+) {
+    var tab by rememberSaveable { mutableStateOf(0) }
+    var showSc by rememberSaveable { mutableStateOf(true) }
+    var showSm by rememberSaveable { mutableStateOf(true) }
+    var parseableOnly by rememberSaveable { mutableStateOf(false) }
+    val devices = if (tab == 0) state.devices else state.previousDevices
+    val scCount = devices.count { it.type == "SC02" }
+    val smCount = devices.size - scCount
+    val visible = devices.filter {
+        (if (it.type == "SC02") showSc else showSm) && (!parseableOnly || it.supportsParsing)
+    }
+    Column(Modifier.fillMaxSize()) {
+        AnalyzerTabs(deviceTabs, tab) { tab = it }
+        if (tab == 0) {
+            Surface(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                shape = RoundedCornerShape(15.dp), color = Color(0xFFEAF5FF),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                ) {
+                    Box(
+                        Modifier.size(42.dp).background(Color(0xFFD3E9FF), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Glyph(Mark.Bluetooth, MaterialTheme.colorScheme.primary)
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            if (state.scanning) "正在扫描…" else "扫描已停止",
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "发现 ${devices.size} 台设备（SC02: $scCount，SM02: $smCount）",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (state.scanning) {
+                        OutlinedIconButton(onClick = stopScan) {
+                            Glyph(Mark.Stop, MaterialTheme.colorScheme.primary, description = "停止扫描")
+                        }
+                    }
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            DeviceFilter("SC02($scCount)", showSc) { showSc = it }
+            DeviceFilter("SM02($smCount)", showSm) { showSm = it }
+            Row(
+                Modifier.toggleable(parseableOnly, role = Role.Switch, onValueChange = { parseableOnly = it }),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("只显示可解析", style = MaterialTheme.typography.labelSmall)
+                Switch(checked = parseableOnly, onCheckedChange = null)
+            }
+        }
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (visible.isEmpty()) item {
+                Panel {
+                    Text(when {
+                        devices.isNotEmpty() -> "当前筛选下没有设备"
+                        tab == 1 -> "本次会话暂无离线设备"
+                        state.scanning -> "正在查找附近的 SC02 和 SM02"
+                        else -> "开始扫描以查找附近的 SC02 和 SM02"
+                    })
+                }
+            }
+            items(visible, key = { it.address }) {
+                DeviceRow(it, it.address == state.lastSelectedAddress, tab == 1) { select(it.address) }
+            }
+        }
+        Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
+            Button(
+                onClick = { tab = 0; startScan() },
+                modifier = Modifier.navigationBarsPadding().fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp).height(50.dp),
+                shape = RoundedCornerShape(13.dp),
+            ) {
+                Glyph(Mark.Refresh, size = 21.dp)
+                Text(if (state.scanning) "重新扫描" else "开始扫描", Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.titleMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceFilter(label: String, checked: Boolean, onCheck: (Boolean) -> Unit) {
+    Row(
+        Modifier.height(48.dp).toggleable(checked, role = Role.Checkbox, onValueChange = onCheck),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Checkbox(checked, onCheckedChange = null)
+        Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+internal fun BluetoothBadge(size: Int = 37) {
+    Box(
+        Modifier.size(size.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) { Glyph(Mark.Bluetooth, Color.White, size = (size * 0.58f).dp) }
+}
+
+@Composable
+private fun DeviceRow(device: DiscoveredDevice, selected: Boolean, history: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+        color = if (selected) colors.primaryContainer else colors.surface,
+        border = BorderStroke(1.dp, if (selected) colors.primary else colors.outlineVariant),
+        shadowElevation = if (selected) 0.dp else 1.dp,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            BluetoothBadge(32)
+            Column(Modifier.weight(1f)) {
+                Text(device.type, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(device.address, style = MaterialTheme.typography.bodyMedium)
+                if (history) Text("曾发现于 ${displayTime(device.lastSeenMillis)}", style = MaterialTheme.typography.labelSmall)
+            }
+            if (!history) {
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("${device.rssi} dBm", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    SignalBars(device.rssi)
+                }
+            }
+            Glyph(Mark.Chevron, colors.primary, size = 19.dp)
+        }
+    }
+}
+
+@Composable
+private fun SignalBars(rssi: Int) {
+    val strength = when {
+        rssi >= -60 -> 4
+        rssi >= -70 -> 3
+        rssi >= -80 -> 2
+        else -> 1
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
+        repeat(4) { index ->
+            Box(
+                Modifier.size(3.dp, (5 + index * 3).dp)
+                    .background(if (index < strength) ReceivingGreen else MaterialTheme.colorScheme.outlineVariant),
+            )
+        }
+    }
+}
+

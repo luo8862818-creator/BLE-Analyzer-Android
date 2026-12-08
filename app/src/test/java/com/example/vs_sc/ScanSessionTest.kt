@@ -1,0 +1,207 @@
+package com.example.vs_sc
+
+import com.example.vs_sc.data.ble.Advertisement
+import com.example.vs_sc.data.history.ExportFormat
+import com.example.vs_sc.data.history.PacketExport
+import com.example.vs_sc.data.protocol.PacketStatus
+import com.example.vs_sc.domain.ScanSession
+import com.example.vs_sc.domain.Screen
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.StringWriter
+
+class ScanSessionTest {
+    @Test
+    fun discoverySortsAtTickDeduplicatesAndAcceptsShortName() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("a", 1, -75))
+        session.receive(ad("b", 2, -60, shortSm02))
+        session.receive(ad("a", 3, -40))
+        session.receive(ad("c", 4, -15, bytes("05 09 53 43 30 31")))
+        assertTrue(session.state.devices.isEmpty())
+        session.tick(750)
+        val devices = session.state.devices
+        assertEquals(listOf("a", "b"), devices.map { it.address })
+        assertEquals(listOf("SC02", "SM02"), devices.map { it.type })
+        assertEquals(-40, devices.first().rssi)
+        assertEquals(2L, devices.first().receivedCount)
+        assertEquals("VS", devices.first().manufacturer)
+        assertEquals(2, devices.first().protocol)
+        session.receive(ad("a", 751, -90, bytes(SC02_SAMPLE).copyOfRange(9, 29)))
+        assertEquals(listOf("a", "b"), session.state.devices.map { it.address })
+        session.tick(1500)
+        assertEquals(listOf("b", "a"), session.state.devices.map { it.address })
+        assertEquals(3L, session.state.devices.last().receivedCount)
+    }
+
+    @Test
+    fun onlySelectedAddressIsParsedAndReSelectingClearsAllPacketState() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("a", 1))
+        session.receive(ad("b", 2))
+        session.tick(750)
+        session.select("a", 751)
+        assertEquals(Screen.LIVE, session.state.screen)
+        assertNull(session.state.target?.latest)
+        session.receive(ad("b", 752, -20))
+        session.receive(ad("a", 750))
+        assertTrue(session.state.target!!.history.isEmpty())
+        session.receive(ad("a", 753))
+        session.select("b", 754)
+        session.goTo(Screen.DEBUG)
+        session.receive(ad("b", 755, -10))
+        assertEquals("a", session.state.target?.device?.address)
+        assertEquals(listOf("a"), session.state.target?.history?.map { it.advertisement.address })
+        assertEquals(1L, session.state.target?.received)
+
+        session.goTo(Screen.DEVICES)
+        session.select("b", 756)
+        assertEquals("b", session.state.target?.device?.address)
+        assertNull(session.state.target?.latest)
+        session.receive(ad("a", 757))
+        session.receive(ad("b", 758, raw = bytes("02 01 06")))
+        assertEquals(PacketStatus.NO_DATA, session.state.target?.latest?.result?.status)
+        assertEquals(0L, session.state.target?.failed)
+        assertTrue(session.state.target!!.latest!!.result.fields.isEmpty())
+    }
+
+    @Test
+    fun timeoutStopAndHistoryInspectionDoNotResurfaceCachedValuesAsFresh() {
+        val session = ScanSession()
+        session.setHistoryLimit(2)
+        session.setScanning(true)
+        session.receive(ad("a", 1))
+        session.select("a", 2)
+        session.receive(ad("a", 3))
+        val first = session.state.target!!.latest!!
+        session.inspect(first.id)
+        session.receive(ad("a", 4, raw = bytes("02 01 06")))
+        session.receive(ad("a", 5))
+        assertEquals(2, session.state.target?.history?.size)
+        assertEquals(first.id, session.state.target?.inspected?.id)
+        assertTrue(session.state.target!!.fresh)
+        session.tick(10_005)
+        assertFalse(session.state.target!!.fresh)
+        assertNull(session.state.target?.live)
+        assertEquals(5L, session.state.target?.latest?.advertisement?.receivedAtMillis)
+        session.inspect(null)
+        assertEquals(session.state.target?.latest, session.state.target?.inspected)
+        session.receive(ad("a", 10_006))
+        assertTrue(session.state.target!!.fresh)
+        assertEquals(10_006L, session.state.target?.live?.advertisement?.receivedAtMillis)
+        session.setScanning(false)
+        session.receive(ad("a", 10_007))
+        assertFalse(session.state.target!!.fresh)
+        assertEquals(4L, session.state.target?.received)
+        session.setScanning(true)
+        assertFalse(session.state.target!!.fresh)
+    }
+
+    @Test
+    fun newerBroadcastUpdatesLiveMeasurementEvenWhileDebugInspectsHistory() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("a", 1))
+        session.select("a", 2)
+        session.receive(ad("a", 3))
+        val first = session.state.target!!.latest!!
+        session.inspect(first.id)
+        val newRaw = bytes(SC02_SAMPLE.replace("85 AE", "8F AE"))
+        session.receive(ad("a", 5, raw = newRaw))
+        session.receive(ad("a", 4))
+        session.receive(ad("a", 6), nowElapsed = 10_006)
+        val target = session.state.target!!
+        assertEquals(2L, target.received)
+        assertEquals(first.id, target.inspected?.id)
+        assertEquals("34.3 ℃", target.live?.result?.fields?.single { it.name == "温度" }?.value)
+    }
+
+    @Test
+    fun alternatingAlarmAndBeaconKeepTelemetryUntilItsOwnTimeout() {
+        val session = ScanSession()
+        session.setHistoryLimit(1)
+        session.setScanning(true)
+        session.receive(ad("a", 1))
+        session.select("a", 2)
+        val telemetryV3 = sc02Raw(3, bytes("14 01 00 06 3D A6 85 AE AA 18 DC 0F 00 0F 02 32 64"))
+        session.receive(ad("a", 3, raw = telemetryV3))
+        session.receive(ad("a", 4, -62, bytes(SC02_ALARM_SAMPLE).copyOf(62)))
+        assertEquals(2, session.state.target?.latest?.result?.protocol)
+        assertEquals(3, session.state.target?.device?.protocol)
+        assertEquals(-62, session.state.target?.device?.rssi)
+        assertEquals(3L, session.state.target?.liveTelemetry?.advertisement?.receivedAtMillis)
+        assertEquals(1, session.state.target?.history?.size)
+        session.receive(ad("a", 9_999, -52, bytes(SC02_ALARM_BEACON)))
+        session.receive(ad("a", 10_000, raw = bytes("05 09 53 43 30 32")))
+        assertEquals(0L, session.state.target?.failed)
+        assertEquals("VS", session.state.target?.device?.manufacturer)
+        assertEquals(3, session.state.target?.device?.protocol)
+        session.tick(10_003)
+        assertTrue(session.state.target!!.fresh)
+        assertNull(session.state.target?.liveTelemetry)
+        session.receive(ad("a", 10_004))
+        assertEquals(2, session.state.target?.liveTelemetry?.result?.protocol)
+        session.setScanning(false)
+        assertNull(session.state.target?.liveTelemetry)
+    }
+
+    @Test
+    fun alarmOnlyDeviceMatchesParseableFilterWithoutClaimingTelemetrySupport() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("a", 1, raw = bytes(SC02_ALARM_SAMPLE)))
+        session.tick(2)
+        val device = session.state.devices.single()
+        assertNull(device.protocol)
+        assertEquals(2, device.alarmProtocol)
+        assertTrue(device.supportsParsing)
+    }
+
+    @Test
+    fun expiredDiscoveryMovesToHistoryAndReappearsWhenBroadcastReturns() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("a", 1))
+        session.tick(10_001)
+        assertTrue(session.state.devices.isEmpty())
+        assertEquals(listOf("a"), session.state.previousDevices.map { it.address })
+        session.receive(ad("a", 10_002))
+        session.tick(10_002)
+        assertEquals(listOf("a"), session.state.devices.map { it.address })
+        assertTrue(session.state.previousDevices.isEmpty())
+        session.refreshDiscovery(10_003)
+        assertTrue(session.state.devices.isEmpty())
+        assertEquals(listOf("a"), session.state.previousDevices.map { it.address })
+    }
+
+    @Test
+    fun csvContainsOnlySelectedHistoryWithRawAndParseDiagnostics() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("visible-a", 1))
+        session.receive(ad("visible-b", 2))
+        session.select("visible-a", 3)
+        session.receive(ad("visible-b", 4))
+        session.receive(ad("visible-a", 5, raw = bytes(SC02_SAMPLE).copyOf(28)))
+        val output = StringWriter()
+        PacketExport.write(output, session.state.target!!.history, ExportFormat.CSV)
+        val csv = output.toString()
+        assertTrue(csv.startsWith("time_utc,time_millis,address,device_type,rssi_dbm,raw_hex,protocol,status,errors,warnings"))
+        assertTrue(csv.contains("1970-01-01T00:00:00.005Z"))
+        assertTrue(csv.contains("visible-a"))
+        assertFalse(csv.contains("visible-b"))
+        assertTrue(csv.contains("02 01 06"))
+        assertTrue(csv.contains("AD 结构长度错误"))
+        assertTrue(csv.contains("MANUFACTURER"))
+    }
+
+    private val shortSm02 = bytes("05 08 53 4D 30 32")
+
+    private fun ad(address: String, time: Long, rssi: Int = -70, raw: ByteArray = bytes(SC02_SAMPLE)) =
+        Advertisement(address, rssi, time, time, raw)
+}
