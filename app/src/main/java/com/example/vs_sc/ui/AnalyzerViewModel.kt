@@ -8,6 +8,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.vs_sc.data.ble.BleScanner
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
+import com.example.vs_sc.data.mqtt.MqttBroker
+import com.example.vs_sc.data.mqtt.MqttClientManager
+import com.example.vs_sc.data.mqtt.MqttForwarder
 import com.example.vs_sc.domain.CapturedPacket
 import com.example.vs_sc.domain.ScanSession
 import com.example.vs_sc.domain.Screen
@@ -22,8 +25,21 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 
 class AnalyzerViewModel(application: Application) : AndroidViewModel(application) {
+    private class MqttRequest(val broker: MqttBroker, val username: String, val password: String)
+
     private val scanner = BleScanner(application)
     private val session = ScanSession()
+    private val mqttPreferences = application.getSharedPreferences("mqtt", Application.MODE_PRIVATE)
+    private val mqtt = MqttClientManager(
+        viewModelScope, mqttPreferences.getString("broker", null)?.let(MqttBroker::parse),
+    )
+    internal val mqttConnection = mqtt.state
+    private val forwarder = MqttForwarder(
+        viewModelScope, mqtt, mqttPreferences.getString("publishTopic", null), SystemClock::elapsedRealtime,
+    )
+    internal val mqttForwarding = forwarder.state
+    internal val mqttPublishTopic = forwarder.topic
+    private var pendingMqtt: MqttRequest? = null
     private val updates = Channel<ScanSession.() -> Unit>(Channel.UNLIMITED)
     private val mutableState = MutableStateFlow(session.state)
     val state = mutableState.asStateFlow()
@@ -63,6 +79,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     fun onBackground() {
         foreground = false
+        forwarder.stop()
         scanner.stop()
         update { setScanning(false) }
     }
@@ -72,9 +89,12 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         if (!foreground || scanner.isScanning) return
         scanStartedAt = SystemClock.elapsedRealtime()
         val error = scanner.start(
-            onPacket = { packet -> update { receive(packet, SystemClock.elapsedRealtime()) } },
+            onPacket = { packet ->
+                update { receive(packet, SystemClock.elapsedRealtime())?.let(forwarder::offer) }
+            },
             onFailure = { reason ->
                 scanRequested = false
+                forwarder.stop()
                 update { setScanning(false, reason) }
             },
         )
@@ -88,9 +108,12 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun retryScan() {
+        val resumeForwarding = mqttForwarding.value.enabled
+        forwarder.stop()
         scanner.stop()
         update { setScanning(false) }
         startScan()
+        if (resumeForwarding) setMqttForwarding(true)
     }
 
     private fun retrySilentTarget(now: Long) {
@@ -105,23 +128,68 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     fun stopScan() {
         scanRequested = false
+        forwarder.stop()
         scanner.stop()
         update { setScanning(false) }
     }
 
     fun onPermissionDenied() {
         scanRequested = false
+        forwarder.stop()
         update { setScanning(false, "扫描权限未授予。可重试，或在应用设置中授权") }
     }
 
     fun select(address: String) {
         val selectedAt = SystemClock.elapsedRealtime()
-        update { select(address, selectedAt) }
+        forwarder.stop()
+        update {
+            val previous = state.target
+            select(address, selectedAt)
+            if (state.target !== previous) forwarder.select(state.target?.device?.address)
+        }
     }
 
-    fun goTo(screen: Screen) = update { goTo(screen) }
+    fun goTo(screen: Screen) {
+        if (screen == Screen.DEVICES) forwarder.stop()
+        update {
+            val hadTarget = state.target != null
+            goTo(screen)
+            if (hadTarget && state.target == null) forwarder.select(null)
+        }
+    }
+    fun showDevices() = update { showDevices() }
     fun inspect(id: Long?) = update { inspect(id) }
     fun setHistoryLimit(limit: Int) = update { setHistoryLimit(limit) }
+
+    fun prepareMqtt(address: String, username: String, password: String): Boolean {
+        if (state.value.target == null || mqtt.state.value.active || pendingMqtt != null) return false
+        val broker = MqttBroker.parse(address) ?: return false
+        mqttPreferences.edit().putString("broker", broker.address).apply()
+        pendingMqtt = MqttRequest(broker, username, password)
+        return true
+    }
+
+    fun finishMqttConnection(permissionGranted: Boolean) {
+        val request = pendingMqtt ?: return
+        pendingMqtt = null
+        if (!permissionGranted) mqtt.permissionDenied(request.broker)
+        else if (state.value.target != null) mqtt.connect(request.broker, request.username, request.password)
+    }
+
+    fun disconnectMqtt() {
+        forwarder.stop()
+        mqtt.disconnect()
+    }
+
+    fun setMqttForwarding(enabled: Boolean) {
+        forwarder.setEnabled(enabled && foreground && scanner.isScanning, state.value.target?.device?.address)
+    }
+
+    internal fun saveMqttPublishTopic(input: String): String? {
+        val error = forwarder.setTopic(input)
+        if (error == null) mqttPreferences.edit().putString("publishTopic", mqttPublishTopic.value).apply()
+        return error
+    }
 
     fun prepareExport(format: ExportFormat): String? {
         val history = state.value.target?.history?.takeIf { it.isNotEmpty() } ?: return null
@@ -157,7 +225,9 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        forwarder.stop()
         scanner.stop()
+        mqtt.close()
         updates.close()
     }
 }

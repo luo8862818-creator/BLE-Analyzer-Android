@@ -21,7 +21,7 @@ import androidx.compose.ui.unit.dp
 
 internal enum class Mark {
     Bluetooth, Clock, Back, Chevron, More, Settings, Stop, Refresh,
-    Chart, Info, Layers, Code, File, Copy, Thermometer, Drop, Battery, Run, Pulse, Gauge,
+    Chart, Info, Layers, Code, File, Copy, Thermometer, Drop, Battery, Run, Pulse, Gauge, Cloud,
 }
 
 @Composable
@@ -103,6 +103,19 @@ internal fun Glyph(
                 }
                 Mark.Pulse -> path(2f, 12f, 6f, 12f, 8f, 7f, 11f, 18f, 14f, 4f, 17f, 15f, 19f, 12f, 22f, 12f)
                 Mark.Gauge -> { circle(12f, 12f, 9f); path(12f, 12f, 16f, 8f); circle(12f, 12f, 1.7f, true) }
+                Mark.Cloud -> {
+                    val cloud = Path().apply {
+                        moveTo(8f, 19f)
+                        lineTo(7f, 19f)
+                        cubicTo(1f, 19f, 1f, 11f, 6f, 11f)
+                        cubicTo(6f, 3f, 17f, 3f, 18f, 11f)
+                        cubicTo(23f, 11f, 23f, 19f, 17f, 19f)
+                        lineTo(16f, 19f)
+                    }
+                    drawPath(cloud, tint, style = stroke)
+                    path(8f, 14f, 12f, 10f, 16f, 14f)
+                    path(12f, 10f, 12f, 21f)
+                }
             }
         }
     }

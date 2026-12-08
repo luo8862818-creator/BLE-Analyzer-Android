@@ -18,8 +18,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,7 +44,7 @@ private val metricIcons = mapOf(
 private val metricLabels = mapOf("日活动量" to "活动量", "平均活动强度" to "平均强度", "当前活动强度" to "当前强度")
 
 @Composable
-internal fun LiveDataScreen(target: TargetSession, onDevices: () -> Unit, onDebug: () -> Unit, scanning: Boolean = true) {
+internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
     var tab by rememberSaveable { mutableStateOf(0) }
     val packet = target.live
     val telemetry = target.liveTelemetry ?: packet?.takeIf { it.result.isTelemetry }
@@ -149,11 +147,6 @@ internal fun LiveDataScreen(target: TargetSession, onDevices: () -> Unit, onDebu
                     }
                 }
             }
-        }
-        NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
-            NavigationBarItem(selected = false, onClick = onDevices, icon = { Glyph(Mark.Bluetooth) }, label = { Text("设备") })
-            NavigationBarItem(selected = true, onClick = { tab = 0 }, icon = { Glyph(Mark.Chart) }, label = { Text("实时数据") })
-            NavigationBarItem(selected = false, onClick = onDebug, icon = { Glyph(Mark.Code) }, label = { Text("调试") })
         }
     }
 }

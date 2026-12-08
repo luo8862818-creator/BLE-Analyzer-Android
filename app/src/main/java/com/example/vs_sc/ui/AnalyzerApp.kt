@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -15,6 +16,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -40,6 +43,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.vs_sc.data.ble.hexByte
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.domain.Screen
+import com.example.vs_sc.ui.mqtt.MqttForwardScreen
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,6 +56,7 @@ fun AnalyzerApp(
     model: AnalyzerViewModel,
     startScan: () -> Unit,
     export: (ExportFormat) -> Unit,
+    connectMqtt: (String, String, String) -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -67,7 +72,9 @@ fun AnalyzerApp(
     }
 
     val screen = state.screen
-    val back = { model.goTo(if (screen == Screen.DEBUG) Screen.LIVE else Screen.DEVICES) }
+    val back = {
+        model.goTo(if (screen == Screen.DEBUG || (screen == Screen.MQTT && state.target != null)) Screen.LIVE else Screen.DEVICES)
+    }
     fun openDebug() {
         model.inspect(null)
         model.goTo(Screen.DEBUG)
@@ -84,6 +91,7 @@ fun AnalyzerApp(
                     Screen.DEVICES -> "SC02/SM02 蓝牙设备"
                     Screen.LIVE -> "实时数据"
                     Screen.DEBUG -> "协议调试"
+                    Screen.MQTT -> "MQTT 数据转发"
                 },
                 back = if (screen == Screen.DEVICES) null else back,
                 scanAction = if (state.scanning) model::stopScan else startScan,
@@ -91,8 +99,31 @@ fun AnalyzerApp(
                 retry = if (screen != Screen.DEVICES && state.scanning) model::retryScan else null,
             )
         },
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                val marks = listOf(Mark.Bluetooth, Mark.Chart, Mark.Code, Mark.Cloud)
+                val labels = listOf("设备", "实时数据", "调试", "MQTT")
+                Screen.entries.forEachIndexed { index, entry ->
+                    NavigationBarItem(
+                        selected = screen == entry,
+                        enabled = state.target != null || entry == Screen.DEVICES || entry == Screen.MQTT,
+                        onClick = {
+                            if (entry != screen) {
+                                when (entry) {
+                                    Screen.DEVICES -> model.showDevices()
+                                    Screen.DEBUG -> openDebug()
+                                    else -> model.goTo(entry)
+                                }
+                            }
+                        },
+                        icon = { Glyph(marks[index]) },
+                        label = { Text(labels[index]) },
+                    )
+                }
+            }
+        },
     ) { insets ->
-        Column(Modifier.fillMaxSize().padding(insets)) {
+        Column(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
             state.scanError?.let {
                 Text(
                     it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -113,13 +144,23 @@ fun AnalyzerApp(
                 )
                 Screen.LIVE -> state.target?.let { target ->
                     key(target.device.address) {
-                        LiveDataScreen(target, back, ::openDebug, scanning = state.scanning)
+                        LiveDataScreen(target, scanning = state.scanning)
                     }
                 }
                 Screen.DEBUG -> state.target?.let { target ->
                     key(target.device.address) {
                         ProtocolDebugScreen(target, state.historyLimit, model::inspect, model::setHistoryLimit, export)
                     }
+                }
+                Screen.MQTT -> {
+                    val connection by model.mqttConnection.collectAsStateWithLifecycle()
+                    val forwarding by model.mqttForwarding.collectAsStateWithLifecycle()
+                    val topic by model.mqttPublishTopic.collectAsStateWithLifecycle()
+                    MqttForwardScreen(
+                        state.target, connection, connectMqtt, model::disconnectMqtt,
+                        state.scanning, forwarding, model::setMqttForwarding,
+                        topic, model::saveMqttPublishTopic,
+                    )
                 }
             }
         }

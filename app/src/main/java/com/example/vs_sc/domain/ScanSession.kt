@@ -52,7 +52,7 @@ data class TargetSession(
     val inspected: CapturedPacket? get() = viewingPacket ?: latest
 }
 
-enum class Screen { DEVICES, LIVE, DEBUG }
+enum class Screen { DEVICES, LIVE, DEBUG, MQTT }
 
 data class AnalyzerState(
     val screen: Screen = Screen.DEVICES,
@@ -84,24 +84,21 @@ internal class ScanSession {
         if (!active) publishDevices()
     }
 
-    fun receive(packet: Advertisement, nowElapsed: Long = packet.receivedAtElapsedMillis) {
+    fun receive(packet: Advertisement, nowElapsed: Long = packet.receivedAtElapsedMillis): CapturedPacket? {
         val seen = packet.receivedAtElapsedMillis
-        if (!state.scanning || nowElapsed - seen >= BROADCAST_TIMEOUT_MS) return
+        if (!state.scanning || nowElapsed - seen >= BROADCAST_TIMEOUT_MS) return null
         val previous = devices[packet.address]
-        if (previous != null && seen < previous.lastSeenElapsedMillis) return
+        if (previous != null && seen < previous.lastSeenElapsedMillis) return null
         val target = state.target
         if (target != null && packet.address == target.device.address) {
-            if (seen >= target.selectedAtElapsedMillis) {
-                capture(packet, target, nowElapsed)
-            }
-            return
+            return if (seen >= target.selectedAtElapsedMillis) capture(packet, target, nowElapsed) else null
         }
 
         val ad = AdStructureParser.parse(packet.raw)
-        val type = ad.localName ?: previous?.type ?: return
+        val type = ad.localName ?: previous?.type ?: return null
         if (type != "SC02" && type != "SM02") {
             if (devices.remove(packet.address) != null) discoveriesChanged = true
-            return
+            return null
         }
         val manufacturers = ad.manufacturers()
         val vs = manufacturers.filter { it.isVs }.singleOrNull()
@@ -121,6 +118,7 @@ internal class ScanSession {
             (previous?.receivedCount ?: 0) + 1, manufacturer, protocol, seen, alarmProtocol,
         )
         discoveriesChanged = true
+        return null
     }
 
     fun select(address: String, nowElapsed: Long) {
@@ -143,9 +141,14 @@ internal class ScanSession {
         if (screen == Screen.DEVICES) {
             state = state.copy(screen = screen, target = null)
             publishDevices()
-        } else if (state.target != null) {
+        } else if (screen == Screen.MQTT || state.target != null) {
             state = state.copy(screen = screen)
         }
+    }
+
+    fun showDevices() {
+        state = state.copy(screen = Screen.DEVICES)
+        publishDevices()
     }
 
     fun inspect(id: Long?) {
@@ -182,7 +185,7 @@ internal class ScanSession {
         discoveriesChanged = false
     }
 
-    private fun capture(packet: Advertisement, target: TargetSession, nowElapsed: Long) {
+    private fun capture(packet: Advertisement, target: TargetSession, nowElapsed: Long): CapturedPacket {
         val result = ProtocolDecoder.decode(target.device.type, AdStructureParser.parse(packet.raw))
         val captured = CapturedPacket(++nextPacketId, packet, target.device.type, result)
         val telemetry = if (result.isTelemetry && result.status == PacketStatus.SUCCESS) captured else
@@ -210,5 +213,6 @@ internal class ScanSession {
             liveTelemetry = telemetry,
         )
         state = state.copy(target = updated)
+        return captured
     }
 }

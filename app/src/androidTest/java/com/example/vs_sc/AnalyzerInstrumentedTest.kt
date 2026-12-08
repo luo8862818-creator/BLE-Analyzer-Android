@@ -47,7 +47,9 @@ class AnalyzerInstrumentedTest {
 
     @Test
     fun liveScreenDisplaysSelectionAndDecodedSample() {
-        show { LiveDataScreen(target, {}, {}) }
+        show { LiveDataScreen(target) }
+        compose.onNodeWithText("设备").assertDoesNotExist()
+        compose.onNodeWithText("调试").assertDoesNotExist()
         compose.onNodeWithText(ad.address).assertIsDisplayed()
         compose.onNodeWithText("接收中").assertIsDisplayed()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("33.3 ℃"))
@@ -66,7 +68,7 @@ class AnalyzerInstrumentedTest {
 
     @Test
     fun liveScreenClearsExpiredValues() {
-        show { LiveDataScreen(target.copy(fresh = false), {}, {}) }
+        show { LiveDataScreen(target.copy(fresh = false)) }
         compose.onNodeWithText("暂时未收到广播").assertIsDisplayed()
         compose.onNodeWithText("33.3 ℃").assertDoesNotExist()
     }
@@ -74,7 +76,7 @@ class AnalyzerInstrumentedTest {
     @Test
     fun liveScreenShowsAlarmWhileRetainingLastTelemetry() {
         val alarm = alarmPacket()
-        show { LiveDataScreen(target.copy(history = listOf(alarm), liveTelemetry = packet), {}, {}) }
+        show { LiveDataScreen(target.copy(history = listOf(alarm), liveTelemetry = packet)) }
         compose.onNodeWithText("接收中").assertIsDisplayed()
         compose.onNodeWithText("报警数据广播").assertIsDisplayed()
         compose.onNodeWithText("跌倒").assertIsDisplayed()

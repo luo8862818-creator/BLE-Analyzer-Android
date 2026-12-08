@@ -1,5 +1,8 @@
 package com.example.vs_sc
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -16,6 +19,9 @@ class MainActivity : ComponentActivity() {
     private val model: AnalyzerViewModel by viewModels()
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (allowed) model.startScan() else model.onPermissionDenied()
+    }
+    private val localNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.finishMqttConnection(it)
     }
     private val createCsv = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) {
         model.finishExport(it, ExportFormat.CSV)
@@ -42,6 +48,15 @@ class MainActivity : ComponentActivity() {
                             when (format) {
                                 ExportFormat.CSV -> createCsv.launch(filename)
                                 ExportFormat.JSON -> createJson.launch(filename)
+                            }
+                        }
+                    },
+                    connectMqtt = { address, username, password ->
+                        if (model.prepareMqtt(address, username, password)) {
+                            if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
+                                localNetwork.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                            } else {
+                                model.finishMqttConnection(true)
                             }
                         }
                     },
