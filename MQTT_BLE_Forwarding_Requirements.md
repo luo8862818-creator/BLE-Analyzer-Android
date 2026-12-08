@@ -215,60 +215,35 @@ if (result.device.address != selectedDeviceAddress) {
 BLE 广播可能频繁到达，必须考虑 MQTT 发布速度：
 
 - 不要在 BLE ScanCallback 中执行阻塞式网络操作。
-- 使用独立协程/Executor 或队列处理 publish。
-- 第一版建议限制为每台选中设备每秒最多发布 5 条；该阈值应做成配置常量，后续可调整。
-- 超过限制的广播计入“限流跳过”统计。
-- 不允许无限队列积压。
-- 如果 MQTT 客户端繁忙，应丢弃新数据或按明确策略处理，并记录原因；第一版建议丢弃，不积压历史实时广播。
-
-说明：限流是 APP 到 MQTT 的发布限制，不代表 BLE 设备本身的广播频率。
+- 每个扫描结果先尝试非阻塞发布，再进入本地协议解析。每包一条即时消息。
+- MQTT 客户端尚未完成的发布达到 64 条时，跳过新包并计入“繁忙”统计。
+- 设备列表随广播更新。定时检查只处理离线、超时和扫描恢复。
 
 ## 5. MQTT Topic 与 Payload 约定
 
-由于手机直连 BLE 后没有 USB 网关的 `usbmac`，不要伪造网关身份，也不要直接假定手机 APP 发布的消息能兼容现有网关 Topic。
-
-第一版定义独立 Topic：
+默认 Topic 可在 MQTT 页面编辑。
 
 ```text
-mobile/ble/{deviceType}/{deviceAddress}
+VS/UPLINK/GE/BROADCAST/4851FFFFFF01
 ```
 
-示例：
-
-```text
-mobile/ble/SC02/48:52:01:00:06:3D
-```
-
-如项目后端有既定 Topic 规范，应由用户/后端确认后再修改，不得擅自宣称兼容 `VS/UPLINK/GE/BROADCAST/{usbmac}`。
-
-建议 JSON Payload：
+每条 JSON 消息包含当前选中的一个设备。
 
 ```json
 {
-  "source": "android_ble_app",
-  "deviceType": "SC02",
-  "deviceName": "SC02",
-  "deviceAddress": "48:52:01:00:06:3D",
-  "rssi": -56,
-  "timestamp": "2026-12-08T20:16:32.123+08:00",
-  "protocolVendor": "VS",
-  "protocolVersion": "0x02",
-  "rawHex": "02 01 06 05 09 53 43 30 32 13 FF 56 53 02 ...",
-  "rawBytes": [
-    2, 1, 6, 5, 9, 83, 67, 48, 50
-  ]
+  "usbmac": "4851FFFFFF01",
+  "device": [{
+    "mac": "48:52:01:00:06:3d",
+    "rssi": "-47",
+    "adv": "02010605095343303213ff565302140100063da60fbaa319b00f001310",
+    "blename": "424c452d343835323031303030363344"
+  }]
 }
 ```
 
-实现要求：
-
-- `rawHex` 必须是当前 ScanRecord 原始字节的完整 HEX 表示，不得使用省略号；上面省略号仅为文档示意。
-- `rawBytes` 必须包含全部原始字节，数值范围 0～255。
-- `protocolVendor`、`protocolVersion` 能从广播可靠识别时填写；不能识别时为 null。
-- 时间使用带时区的 ISO-8601 格式。
-- 可选增加 `parsedData`，但它只能来自现有统一协议解析器；SM02 未有协议时不得伪造解析字段。
-- 不要在 Payload 中包含 MQTT 密码、手机隐私信息或无关系统信息。
-- Payload 应包含完整原始广播，使后端可以独立复解析。
+- `usbmac` 使用约定值 `4851FFFFFF01`。
+- `adv` 使用连续小写 HEX，省去 Android 在最后一个 AD 结构之后的补零，保留字段内的零字节。
+- `blename` 为 `BLE-` 加大写无冒号 MAC 地址的 UTF-8 HEX 编码，同一地址固定使用同一个名称。
 
 ### 5.1 QoS 与 Retain
 
@@ -283,11 +258,9 @@ UI/日志应区分“客户端已提交发送”和“Broker 已确认收到”�
 
 ## 6. 配置持久化
 
-- Broker 地址保存到本地，APP 重启后回显。
-- 可选用户名保存时不得明文写日志。
-- 密码如需保存，应使用 Android 安全存储方案；第一版若不做认证则不保存密码。
-- 自动转发开关默认关闭，APP 重启后不得自动开始转发，避免用户未察觉就持续上传。
-- MQTT 连接状态不能持久化为“已连接”；每次启动都必须重新连接验证。
+- 应用私有 SQLite 数据库 `analyzer_settings.db` 保存 Broker 地址、用户名、密码、发布主题、自动转发偏好、上次设备地址和历史记录上限。密码用 Android Keystore 的密钥加密。
+- 旧版本已保存的 Broker 地址和主题在创建数据库时自动迁移。
+- 自动转发默认关闭。开启后，扫描及 MQTT 连接恢复时继续发送新广播。应用重启后仍需手动选择设备并连接 Broker。
 
 ## 7. 错误处理
 
@@ -326,7 +299,7 @@ UI/日志应区分“客户端已提交发送”和“Broker 已确认收到”�
 
 ### 协议调试界面
 
-- 当前设备的 RAW HEX 应与 MQTT Payload 中的 `rawHex` 一致。
+- 调试页保留原始扫描记录。MQTT Payload 的 `adv` 省去 AD 结构之后的补零。
 - 可在调试界面显示“是否已转发”及对应 Topic，便于核对。
 - 调试页面不能自己再次发布消息。
 
@@ -359,7 +332,7 @@ ui/
 职责：
 
 - `MqttClientManager`：建立连接、断开连接、重连、暴露连接状态。
-- `MqttPublisher`：接收待发布消息，执行限流和 publish。
+- `MqttForwarder`：逐包提交 MQTT 发布并统计断线、繁忙和空广播。
 - `MqttPayload`：统一生成 JSON。
 - `ForwardSelectedDeviceBroadcastUseCase`：校验设备选择、转发开关和连接状态，确保设备隔离。
 - `MqttForwardViewModel`：只管理页面状态，不直接操作 BLE 底层 API。
@@ -417,7 +390,7 @@ MQTT 依赖可使用成熟 Android MQTT 客户端库；Codex 应检查项目现�
 4. 增加自动转发开关和设备地址过滤。
 5. 增加 Topic 和 JSON Payload 生成。
 6. 将选中设备的 ScanResult 原始字节接入 MQTT 发布流程。
-7. 增加限流、断线跳过、自动重连和发送统计。
+7. 增加断线跳过、发送背压、自动重连和发送统计。
 8. 增加最近发送记录。
 9. 用测试 Broker 验证实际消息；订阅对应 Topic 检查消息内容。
 10. 用两台以上 SC02/SM02 设备验证：只转发被选中的设备。

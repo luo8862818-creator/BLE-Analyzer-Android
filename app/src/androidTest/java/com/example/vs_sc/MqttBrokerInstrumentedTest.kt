@@ -4,19 +4,17 @@ import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.vs_sc.data.ble.Advertisement
-import com.example.vs_sc.data.ble.hex
-import com.example.vs_sc.data.ble.unsigned
+import com.example.vs_sc.data.ble.compactHex
 import com.example.vs_sc.data.mqtt.DEFAULT_MQTT_TOPIC
 import com.example.vs_sc.data.mqtt.MqttBroker
 import com.example.vs_sc.data.mqtt.MqttClientManager
 import com.example.vs_sc.data.mqtt.MqttForwarder
-import com.example.vs_sc.domain.ScanSession
+import com.example.vs_sc.data.mqtt.MqttPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -34,6 +32,7 @@ import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import java.util.Locale
 
 @RunWith(AndroidJUnit4::class)
 class MqttBrokerInstrumentedTest {
@@ -58,34 +57,29 @@ class MqttBrokerInstrumentedTest {
             val second = "48:52:01:00:06:3E"
             val adBytes = byteArrayOf(2, 1, 6, 5, 9, 0x53, 0x43, 0x30, 0x32, 4, 0xFF.toByte(), 0x56, 0x53, 0x02)
             fun packet(address: String) = Advertisement(address, -56, System.currentTimeMillis(), SystemClock.elapsedRealtime(), adBytes)
-            val scan = ScanSession().apply {
-                setScanning(true)
-                receive(packet(first))
-                receive(packet(second))
-            }
             for ((selected, other) in listOf(first to second, second to first)) {
-                scan.showDevices()
-                scan.select(selected, SystemClock.elapsedRealtime())
                 forward.select(selected)
-                scan.receive(packet(other))?.let(forward::offer)
+                withContext(Dispatchers.Main) { forward.offer(packet(other)) }
                 assertNull(withTimeoutOrNull(250) { messages.receive() })
                 forward.setEnabled(true, selected)
-                delay(15)
-                scan.receive(packet(other))?.let(forward::offer)
-                scan.receive(packet(selected))?.let(forward::offer)
+                withContext(Dispatchers.Main) {
+                    forward.offer(packet(other))
+                    forward.offer(packet(selected))
+                }
 
                 val (topic, message) = withTimeout(5_000) { messages.receive() }
                 assertEquals(DEFAULT_MQTT_TOPIC, topic)
                 assertEquals(0, message.qos)
                 assertFalse(message.isRetained)
                 val payload = JSONObject(message.payload.toString(Charsets.UTF_8))
-                assertEquals(selected, payload.getString("deviceAddress"))
-                assertEquals("SC02", payload.getString("deviceType"))
-                assertEquals(-56, payload.getInt("rssi"))
-                assertEquals(adBytes.hex(), payload.getString("rawHex"))
-                assertEquals(adBytes.map { it.unsigned() }, payload.getJSONArray("rawBytes").let { bytes ->
-                    (0 until bytes.length()).map(bytes::getInt)
-                })
+                assertEquals("4851FFFFFF01", payload.getString("usbmac"))
+                val devices = payload.getJSONArray("device")
+                assertEquals(1, devices.length())
+                val device = devices.getJSONObject(0)
+                assertEquals(selected.lowercase(Locale.ROOT), device.getString("mac"))
+                assertEquals("-56", device.get("rssi"))
+                assertEquals(adBytes.compactHex(), device.getString("adv"))
+                assertEquals(MqttPayload.deviceNameHex(selected), device.getString("blename"))
                 assertNull(withTimeoutOrNull(300) { messages.receive() })
             }
         } finally {

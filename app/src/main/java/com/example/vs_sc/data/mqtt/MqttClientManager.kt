@@ -17,10 +17,13 @@ import org.eclipse.paho.client.mqttv3.MqttException
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import java.net.ConnectException
+import java.net.InetAddress
 import java.net.NoRouteToHostException
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.UUID
+import javax.net.SocketFactory
 
 internal enum class MqttStatus(val label: String) {
     UNCONFIGURED("未配置"), IDLE("未连接"), CONNECTING("正在连接"), CONNECTED("已连接"),
@@ -39,7 +42,7 @@ internal data class MqttConnection(
 }
 
 // State changes and public calls run on the owner's dispatcher (Main in the app).
-// Paho handles socket I/O on its own threads. Callbacks return to the owner before changing state.
+// Paho handles socket I/O on its own threads. Connection callbacks return to the owner.
 internal class MqttClientManager(private val scope: CoroutineScope, savedBroker: MqttBroker?) {
     private val connection = MutableStateFlow(MqttConnection(savedBroker))
     val state = connection.asStateFlow()
@@ -49,6 +52,10 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
     private var retry: Job? = null
     private var deadline: Job? = null
     private var retryDelay = FIRST_RETRY_MS
+
+    fun restoreBroker(broker: MqttBroker?) {
+        if (state.value == MqttConnection(null)) connection.value = MqttConnection(broker)
+    }
 
     fun connect(broker: MqttBroker, username: String, password: String) {
         val previous = state.value
@@ -60,6 +67,7 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
             keepAliveInterval = 30
             connectionTimeout = CONNECT_TIMEOUT_SECONDS
             isCleanSession = true
+            socketFactory = LowLatencySocketFactory
             if (username.isNotEmpty()) userName = username
             if (password.isNotEmpty()) setPassword(password.toCharArray())
         }
@@ -89,11 +97,11 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
         if (!state.value.connected || !current.isConnected) return false
         current.publish(topic, payload, 0, false, null, object : IMqttActionListener {
             override fun onSuccess(token: IMqttToken?) {
-                scope.launch { completed(null) }
+                completed(null)
             }
 
             override fun onFailure(token: IMqttToken?, error: Throwable?) {
-                scope.launch { completed(error.toMqttError().message) }
+                completed(error.toMqttError().message)
             }
         })
         return true
@@ -187,6 +195,24 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
         const val FIRST_RETRY_MS = 1_000L
         const val MAX_RETRY_MS = 60_000L
     }
+}
+
+private object LowLatencySocketFactory : SocketFactory() {
+    private val delegate = getDefault()
+
+    override fun createSocket(): Socket = delegate.createSocket().apply { tcpNoDelay = true }
+
+    override fun createSocket(host: String, port: Int): Socket =
+        delegate.createSocket(host, port).apply { tcpNoDelay = true }
+
+    override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket =
+        delegate.createSocket(host, port, local, localPort).apply { tcpNoDelay = true }
+
+    override fun createSocket(host: InetAddress, port: Int): Socket =
+        delegate.createSocket(host, port).apply { tcpNoDelay = true }
+
+    override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket =
+        delegate.createSocket(host, port, local, localPort).apply { tcpNoDelay = true }
 }
 
 private enum class MqttError(val message: String, val retryable: Boolean = true) {

@@ -61,7 +61,7 @@ fun AnalyzerApp(
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val view = LocalView.current
-    val keepListening = state.scanning && state.target != null
+    val keepListening = state.scanning
     DisposableEffect(view, keepListening) {
         val previous = view.keepScreenOn
         if (keepListening) view.keepScreenOn = true
@@ -156,10 +156,11 @@ fun AnalyzerApp(
                     val connection by model.mqttConnection.collectAsStateWithLifecycle()
                     val forwarding by model.mqttForwarding.collectAsStateWithLifecycle()
                     val topic by model.mqttPublishTopic.collectAsStateWithLifecycle()
+                    val settings by model.settings.collectAsStateWithLifecycle()
                     MqttForwardScreen(
                         state.target, connection, connectMqtt, model::disconnectMqtt,
                         state.scanning, forwarding, model::setMqttForwarding,
-                        topic, model::saveMqttPublishTopic,
+                        topic, model::saveMqttPublishTopic, settings,
                     )
                 }
             }

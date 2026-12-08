@@ -1,12 +1,32 @@
 package com.example.vs_sc.data.ble
 
 private const val HEX_DIGITS = "0123456789ABCDEF"
+private const val LOWER_HEX_DIGITS = "0123456789abcdef"
 
 fun Byte.unsigned(): Int = toInt() and 0xFF
 
 fun Int.hexByte(): String = "${HEX_DIGITS[(this shr 4) and 15]}${HEX_DIGITS[this and 15]}"
 
 fun ByteArray.hex(): String = joinToString(" ") { it.unsigned().hexByte() }
+
+internal fun ByteArray.compactHex(length: Int = size): String = buildString(length * 2) {
+    for (index in 0 until length) {
+        val byte = this@compactHex[index].unsigned()
+        append(LOWER_HEX_DIGITS[byte shr 4])
+        append(LOWER_HEX_DIGITS[byte and 15])
+    }
+}
+
+internal fun ByteArray.advertisementLength(): Int {
+    var offset = 0
+    while (offset < size) {
+        val length = this[offset].unsigned()
+        // Android can pad the record after the last AD structure. Zeros inside a field are data.
+        if (length == 0) return offset
+        offset += length + 1
+    }
+    return size
+}
 
 data class Advertisement(
     val address: String,

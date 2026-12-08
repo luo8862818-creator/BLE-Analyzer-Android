@@ -15,15 +15,14 @@ import java.io.StringWriter
 
 class ScanSessionTest {
     @Test
-    fun discoverySortsAtTickDeduplicatesAndAcceptsShortName() {
+    fun discoveryUpdatesOnReceiveDeduplicatesAndAcceptsShortName() {
         val session = ScanSession()
         session.setScanning(true)
         session.receive(ad("a", 1, -75))
+        assertEquals(listOf("a"), session.state.devices.map { it.address })
         session.receive(ad("b", 2, -60, shortSm02))
         session.receive(ad("a", 3, -40))
         session.receive(ad("c", 4, -15, bytes("05 09 53 43 30 31")))
-        assertTrue(session.state.devices.isEmpty())
-        session.tick(750)
         val devices = session.state.devices
         assertEquals(listOf("a", "b"), devices.map { it.address })
         assertEquals(listOf("SC02", "SM02"), devices.map { it.type })
@@ -32,8 +31,6 @@ class ScanSessionTest {
         assertEquals("VS", devices.first().manufacturer)
         assertEquals(2, devices.first().protocol)
         session.receive(ad("a", 751, -90, bytes(SC02_SAMPLE).copyOfRange(9, 29)))
-        assertEquals(listOf("a", "b"), session.state.devices.map { it.address })
-        session.tick(1500)
         assertEquals(listOf("b", "a"), session.state.devices.map { it.address })
         assertEquals(3L, session.state.devices.last().receivedCount)
     }

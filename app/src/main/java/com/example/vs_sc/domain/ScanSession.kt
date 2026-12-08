@@ -91,13 +91,15 @@ internal class ScanSession {
         if (previous != null && seen < previous.lastSeenElapsedMillis) return null
         val target = state.target
         if (target != null && packet.address == target.device.address) {
-            return if (seen >= target.selectedAtElapsedMillis) capture(packet, target, nowElapsed) else null
+            if (seen < target.selectedAtElapsedMillis) return null
+            return capture(packet, target, nowElapsed).also { publishDiscoveryIfVisible(nowElapsed) }
         }
 
         val ad = AdStructureParser.parse(packet.raw)
         val type = ad.localName ?: previous?.type ?: return null
         if (type != "SC02" && type != "SM02") {
             if (devices.remove(packet.address) != null) discoveriesChanged = true
+            publishDiscoveryIfVisible(nowElapsed)
             return null
         }
         val manufacturers = ad.manufacturers()
@@ -118,6 +120,7 @@ internal class ScanSession {
             (previous?.receivedCount ?: 0) + 1, manufacturer, protocol, seen, alarmProtocol,
         )
         discoveriesChanged = true
+        publishDiscoveryIfVisible(nowElapsed)
         return null
     }
 
@@ -162,8 +165,12 @@ internal class ScanSession {
         state = state.copy(historyLimit = limit, target = state.target?.let { it.copy(history = it.history.take(limit)) })
     }
 
+    fun restoreLastSelectedAddress(address: String?) {
+        if (state.lastSelectedAddress == null) state = state.copy(lastSelectedAddress = address)
+    }
+
     fun tick(nowElapsed: Long) {
-        if (state.screen == Screen.DEVICES) publishDevices(nowElapsed)
+        publishDiscoveryIfVisible(nowElapsed)
         val target = state.target ?: return
         val lastSeen = target.latest?.advertisement?.receivedAtElapsedMillis ?: return
         val fresh = target.fresh && nowElapsed - lastSeen < BROADCAST_TIMEOUT_MS
@@ -171,6 +178,10 @@ internal class ScanSession {
         if (fresh != target.fresh || telemetry != target.liveTelemetry) {
             state = state.copy(target = target.copy(fresh = fresh, liveTelemetry = telemetry))
         }
+    }
+
+    private fun publishDiscoveryIfVisible(nowElapsed: Long) {
+        if (state.screen == Screen.DEVICES) publishDevices(nowElapsed)
     }
 
     private fun publishDevices(nowElapsed: Long = lastDiscoveryCheck) {

@@ -52,6 +52,7 @@ import com.example.vs_sc.data.mqtt.MqttForwarding
 import com.example.vs_sc.data.mqtt.MqttStatus
 import com.example.vs_sc.data.mqtt.PublishRecord
 import com.example.vs_sc.data.mqtt.PublishStatus
+import com.example.vs_sc.data.settings.AnalyzerSettings
 import com.example.vs_sc.domain.TargetSession
 import com.example.vs_sc.ui.Glyph
 import com.example.vs_sc.ui.Mark
@@ -70,13 +71,14 @@ internal fun MqttForwardScreen(
     setForwarding: (Boolean) -> Unit,
     publishTopic: String,
     savePublishTopic: (String) -> String?,
+    settings: AnalyzerSettings? = AnalyzerSettings(broker = connection.broker?.address),
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         CurrentDevice(target)
-        BrokerSettings(target != null, connection, connect, disconnect)
+        BrokerSettings(target != null, connection, connect, disconnect, settings)
         ConnectionStatus(connection)
         ForwardingControl(target, scanning, connection.connected, forwarding, setForwarding, publishTopic, savePublishTopic)
         val current = forwarding.takeIf { it.address == target?.device?.address } ?: MqttForwarding()
@@ -116,11 +118,12 @@ private fun BrokerSettings(
     connection: MqttConnection,
     connect: (String, String, String) -> Unit,
     disconnect: () -> Unit,
+    settings: AnalyzerSettings?,
 ) {
-    var address by rememberSaveable { mutableStateOf(connection.broker?.address.orEmpty()) }
+    var address by remember(settings?.broker) { mutableStateOf(settings?.broker.orEmpty()) }
     var advanced by rememberSaveable { mutableStateOf(false) }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var username by remember(settings?.username) { mutableStateOf(settings?.username.orEmpty()) }
+    var password by remember(settings?.password) { mutableStateOf(settings?.password.orEmpty()) }
     var credentialError by remember { mutableStateOf(false) }
     var addressError by rememberSaveable { mutableStateOf<String?>(null) }
     val connecting = connection.status == MqttStatus.CONNECTING
@@ -131,7 +134,7 @@ private fun BrokerSettings(
                 value = address,
                 onValueChange = { address = it; addressError = null },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !connection.active,
+                enabled = settings != null && !connection.active,
                 singleLine = true,
                 label = { Text("服务器地址") },
                 placeholder = { Text("mqtt://192.168.1.100:1883") },
@@ -155,12 +158,11 @@ private fun BrokerSettings(
                         if (broker != null && !credentialError) {
                             address = broker.address
                             connect(address, username, password)
-                            password = ""
                         }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = hasDevice || connection.active,
+                enabled = (hasDevice && settings != null) || connection.active,
                 shape = MaterialTheme.shapes.medium,
             ) {
                 Text(when {
@@ -174,13 +176,15 @@ private fun BrokerSettings(
             }
             if (advanced) {
                 OutlinedTextField(
-                    username, { username = it; credentialError = false }, Modifier.fillMaxWidth(), enabled = !connection.active,
+                    username, { username = it; credentialError = false }, Modifier.fillMaxWidth(),
+                    enabled = settings != null && !connection.active,
                     label = { Text("用户名（可选）") }, singleLine = true,
                     isError = credentialError,
                     supportingText = if (credentialError) ({ Text("使用密码时请填写用户名") }) else null,
                 )
                 OutlinedTextField(
-                    password, { password = it; credentialError = false }, Modifier.fillMaxWidth(), enabled = !connection.active,
+                    password, { password = it; credentialError = false }, Modifier.fillMaxWidth(),
+                    enabled = settings != null && !connection.active,
                     label = { Text("密码（可选）") }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -237,11 +241,12 @@ private fun ForwardingControl(
     saveTopic: (String) -> String?,
 ) {
     val device = target?.device
-    val canForward = device != null && scanning && connected && forwarding.address == device.address
+    val canForward = device != null && scanning && (connected || forwarding.enabled) && forwarding.address == device.address
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     var editing by rememberSaveable { mutableStateOf(false) }
     val subtitle = when {
         device == null -> "选择设备后可开启"
+        !connected && forwarding.enabled -> "等待服务器恢复连接"
         !connected -> "连接服务器后可开启"
         !scanning -> "扫描已停止"
         target?.fresh != true -> "等待 ${device.type} 的新广播"
@@ -316,7 +321,7 @@ private fun PublishStats(forwarding: MqttForwarding) {
         }
         Text("当前设备会话 · QoS 0", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
         Text(
-            "跳过 ${forwarding.skipped} · 限流 ${forwarding.rateLimited} · 繁忙 ${forwarding.busy}",
+            "跳过 ${forwarding.skipped} · 断线 ${forwarding.unavailable} · 繁忙 ${forwarding.busy} · 空广播 ${forwarding.invalid}",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
         )
         forwarding.lastAttemptAt?.let {
@@ -349,7 +354,6 @@ private fun RecentRecords(records: List<PublishRecord>) {
             val tint = when (record.status) {
                 PublishStatus.SUBMITTED -> ReceivingGreen
                 PublishStatus.FAILED -> MaterialTheme.colorScheme.error
-                PublishStatus.SKIPPED -> MaterialTheme.colorScheme.onSurfaceVariant
             }
             Surface(
                 Modifier.fillMaxWidth().padding(top = 8.dp).clickable { selected = record },
@@ -379,10 +383,8 @@ private fun RecentRecords(records: List<PublishRecord>) {
                         Text(record.topic)
                         Text("原始 HEX", fontWeight = FontWeight.Bold)
                         Text(record.rawHex, fontFamily = FontFamily.Monospace)
-                        record.json?.let {
-                            Text("JSON Payload", fontWeight = FontWeight.Bold)
-                            Text(it, fontFamily = FontFamily.Monospace)
-                        }
+                        Text("JSON Payload", fontWeight = FontWeight.Bold)
+                        Text(record.json, fontFamily = FontFamily.Monospace)
                     }
                 }
             },
