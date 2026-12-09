@@ -1,10 +1,13 @@
 package com.example.vs_sc
 
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -23,5 +26,18 @@ class MqttNavigationTest {
         compose.onNodeWithText("请先选择设备").assertIsDisplayed()
         compose.onNodeWithText("设备").performClick()
         compose.onNodeWithText("SC02/SM02 蓝牙设备").assertIsDisplayed()
+    }
+
+    @Test
+    fun keepsParseableFilterWhenLeavingTheDevicePage() {
+        val filter = compose.onNodeWithText("只显示可解析")
+        val initial = filter.fetchSemanticsNode().config[SemanticsProperties.ToggleableState]
+        filter.performClick()
+        val changed = filter.fetchSemanticsNode().config[SemanticsProperties.ToggleableState]
+        assertNotEquals(initial, changed)
+        compose.onNodeWithText("MQTT").performClick()
+        compose.onNodeWithText("设备").performClick()
+        assertEquals(changed, filter.fetchSemanticsNode().config[SemanticsProperties.ToggleableState])
+        filter.performClick()
     }
 }

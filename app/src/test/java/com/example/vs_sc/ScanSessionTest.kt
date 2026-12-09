@@ -116,6 +116,26 @@ class ScanSessionTest {
         assertEquals(2L, target.received)
         assertEquals(first.id, target.inspected?.id)
         assertEquals("34.3 ℃", target.live?.result?.fields?.single { it.name == "温度" }?.value)
+        session.inspect(null)
+        assertEquals(target.latest, session.state.target?.inspected)
+    }
+
+    @Test
+    fun latestPartialTelemetryReplacesPreviousValues() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("a", 1))
+        session.select("a", 2)
+        session.receive(ad("a", 3))
+        val partial = bytes(SC02_SAMPLE.replace("85 AE", "22 B9")).copyOf(22)
+        session.receive(ad("a", 4, raw = partial))
+        val telemetry = session.state.target!!.liveTelemetry!!
+        assertEquals(session.state.target?.inspected, telemetry)
+        assertEquals(PacketStatus.PARTIAL, telemetry.result.status)
+        assertEquals("23.4 ℃", telemetry.result.fields.single { it.name == "温度" }.value)
+        assertNull(telemetry.result.fields.single { it.name == "压力值" }.value)
+        session.receive(ad("a", 5, raw = bytes(SC02_ALARM_SAMPLE)))
+        assertEquals(telemetry, session.state.target?.liveTelemetry)
     }
 
     @Test

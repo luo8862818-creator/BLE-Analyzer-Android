@@ -19,6 +19,12 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal data class DeviceFilters(
+    val showSc02: Boolean = true,
+    val showSm02: Boolean = true,
+    val parseableOnly: Boolean = false,
+)
+
 internal data class AnalyzerSettings(
     val broker: String? = null,
     val username: String = "",
@@ -27,12 +33,13 @@ internal data class AnalyzerSettings(
     val autoForward: Boolean = false,
     val historyLimit: Int = 200,
     val lastSelectedAddress: String? = null,
+    val deviceFilters: DeviceFilters = DeviceFilters(),
 )
 
 internal class AnalyzerSettingsStore(
     private val context: Context,
     databaseName: String = "analyzer_settings.db",
-) : SQLiteOpenHelper(context, databaseName, null, 1) {
+) : SQLiteOpenHelper(context, databaseName, null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -44,7 +51,10 @@ internal class AnalyzerSettingsStore(
                 publish_topic TEXT NOT NULL,
                 auto_forward INTEGER NOT NULL DEFAULT 0,
                 history_limit INTEGER NOT NULL DEFAULT 200,
-                last_selected_address TEXT
+                last_selected_address TEXT,
+                show_sc02 INTEGER NOT NULL DEFAULT 1,
+                show_sm02 INTEGER NOT NULL DEFAULT 1,
+                parseable_only INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -56,11 +66,21 @@ internal class AnalyzerSettingsStore(
         })
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE settings ADD COLUMN show_sc02 INTEGER NOT NULL DEFAULT 1")
+            db.execSQL("ALTER TABLE settings ADD COLUMN show_sm02 INTEGER NOT NULL DEFAULT 1")
+            db.execSQL("ALTER TABLE settings ADD COLUMN parseable_only INTEGER NOT NULL DEFAULT 0")
+        }
+    }
 
     suspend fun load(onPasswordError: () -> Unit = {}): AnalyzerSettings = disk.async {
         readableDatabase.rawQuery(
-            "SELECT broker, username, password, publish_topic, auto_forward, history_limit, last_selected_address FROM settings WHERE id = 1",
+            """
+            SELECT broker, username, password, publish_topic, auto_forward, history_limit, last_selected_address,
+                show_sc02, show_sm02, parseable_only
+            FROM settings WHERE id = 1
+            """.trimIndent(),
             null,
         ).use { row ->
             check(row.moveToFirst())
@@ -74,6 +94,7 @@ internal class AnalyzerSettingsStore(
                 autoForward = row.getInt(4) != 0,
                 historyLimit = row.getInt(5).coerceIn(1, 1000),
                 lastSelectedAddress = row.getString(6),
+                deviceFilters = DeviceFilters(row.getInt(7) != 0, row.getInt(8) != 0, row.getInt(9) != 0),
             )
         }
     }.await()
@@ -91,6 +112,9 @@ internal class AnalyzerSettingsStore(
                     put("auto_forward", settings.autoForward)
                     put("history_limit", settings.historyLimit)
                     put("last_selected_address", settings.lastSelectedAddress)
+                    put("show_sc02", settings.deviceFilters.showSc02)
+                    put("show_sm02", settings.deviceFilters.showSm02)
+                    put("parseable_only", settings.deviceFilters.parseableOnly)
                 }, "id = 1", null) == 1)
             } catch (_: Exception) {
                 onError()

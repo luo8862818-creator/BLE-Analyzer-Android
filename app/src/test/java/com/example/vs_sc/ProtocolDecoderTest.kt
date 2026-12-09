@@ -34,6 +34,22 @@ class ProtocolDecoderTest {
     private val sampleCustom = bytes("14 01 00 06 3D A6 85 AE AA 18 DC 0F 00 0F 02")
 
     @Test
+    fun paddedTelemetryFromReportUsesAdLengthAndKeepsInternalZeros() {
+        val raw = bytes("02 01 06 05 09 53 43 30 32 13 FF 56 53 02 14 01 00 06 3D A6 22 B9 AA 00 08 2D 00 00 07")
+            .copyOf(62)
+        val result = decode(raw)
+        assertEquals(29, result.ad.paddingOffset)
+        assertEquals(BroadcastFormat.MANUFACTURER, result.format)
+        assertEquals(PacketStatus.SUCCESS, result.status)
+        assertEquals(15, result.length?.actual)
+        field(result, "温度", 6, "22 B9", "23.4 ℃")
+        field(result, "湿度", 6, "22 B9", "57%")
+        field(result, "日活动量", 9, "00 08", "8")
+        field(result, "当前活动强度", 12, "00", "0")
+        field(result, "压力值", 14, "07", "7")
+    }
+
+    @Test
     fun screenshotIsAlarmV2AndDoesNotDecodeTelemetry() {
         val result = decode(bytes(SC02_ALARM_SAMPLE).copyOf(62))
         assertEquals(31, result.ad.paddingOffset)

@@ -126,7 +126,7 @@ internal fun ProtocolDebugScreen(
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
                     }
-                    item { RawBroadcast(packet, target.viewingPacket != null, target.fresh) }
+                    item { RawBroadcast(packet, target.viewingPacket != null, target.fresh, showFullRecord = tab == 1) }
                     if (tab == 0) parseTable(packet)
                     if (tab == 1) {
                         items(packet.result.ad.structures, key = { it.offset }) { entry ->
@@ -167,9 +167,18 @@ internal fun ProtocolDebugScreen(
 }
 
 @Composable
-private fun RawBroadcast(packet: CapturedPacket, pinned: Boolean, fresh: Boolean) {
+private fun RawBroadcast(packet: CapturedPacket, pinned: Boolean, fresh: Boolean, showFullRecord: Boolean) {
     val advertisement = packet.advertisement
-    val raw = remember(packet) { advertisement.raw.hex() }
+    val bytes = advertisement.raw
+    val paddingOffset = remember(packet) {
+        packet.result.ad.paddingOffset?.takeIf { offset ->
+            (offset until bytes.size).all { bytes[it] == 0.toByte() }
+        }
+    }
+    val shownLength = if (showFullRecord) bytes.size else paddingOffset ?: bytes.size
+    val raw = remember(packet, shownLength) {
+        (if (shownLength == bytes.size) bytes else bytes.copyOf(shownLength)).hex()
+    }
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     var copied by remember(packet.id) { mutableStateOf(false) }
     Surface(
@@ -178,10 +187,10 @@ private fun RawBroadcast(packet: CapturedPacket, pinned: Boolean, fresh: Boolean
     ) {
         Column(Modifier.padding(horizontal = 11.dp, vertical = 3.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("原始广播数据（${advertisement.raw.size} 字节）", Modifier.weight(1f),
+                Text("原始广播数据（$shownLength 字节）", Modifier.weight(1f),
                     style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                IconButton(enabled = raw.isNotEmpty() && clipboard != null, onClick = {
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("RAW HEX", raw))
+                IconButton(enabled = bytes.isNotEmpty() && clipboard != null, onClick = {
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("RAW HEX", bytes.hex()))
                     copied = true
                 }) {
                     Glyph(Mark.Copy, size = 20.dp, description = if (copied) "已复制" else "复制原始广播")
@@ -194,10 +203,17 @@ private fun RawBroadcast(packet: CapturedPacket, pinned: Boolean, fresh: Boolean
                 else -> "上次收到的广播"
             }
             Text(
-                "$status · ${displayTime(advertisement.receivedAtMillis, true)}",
+                "$status · 第 ${packet.id} 包 · ${displayTime(advertisement.receivedAtMillis, true)}",
                 Modifier.padding(top = 5.dp, bottom = 6.dp), style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (paddingOffset != null) {
+                Text(
+                    "AD 数据 $paddingOffset 字节 · Android 返回 ${bytes.size} 字节（含 ${bytes.size - paddingOffset} 字节补零）",
+                    Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

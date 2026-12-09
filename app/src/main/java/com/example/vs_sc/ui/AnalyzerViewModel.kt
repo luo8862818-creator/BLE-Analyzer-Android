@@ -13,7 +13,9 @@ import com.example.vs_sc.data.mqtt.MqttClientManager
 import com.example.vs_sc.data.mqtt.MqttForwarder
 import com.example.vs_sc.data.settings.AnalyzerSettings
 import com.example.vs_sc.data.settings.AnalyzerSettingsStore
+import com.example.vs_sc.data.settings.DeviceFilters
 import com.example.vs_sc.domain.CapturedPacket
+import com.example.vs_sc.domain.ScanRecovery
 import com.example.vs_sc.domain.ScanSession
 import com.example.vs_sc.domain.Screen
 import kotlinx.coroutines.Dispatchers
@@ -59,8 +61,8 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     private var foreground = false
     private var scanRequested = false
-    private var scanStartedAt = 0L
-    private var retriedSince: Long? = null
+    private var retryAt: Long? = null
+    private val scanRecovery = ScanRecovery()
 
     init {
         viewModelScope.launch {
@@ -103,7 +105,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
                 delay(750)
                 val now = SystemClock.elapsedRealtime()
                 update { tick(now) }
-                retrySilentTarget(now)
+                maintainScan(now)
             }
         }
     }
@@ -122,48 +124,62 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     fun startScan() {
         scanRequested = true
-        if (!foreground || scanner.isScanning) return
-        scanStartedAt = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        if (!foreground || scanner.isScanning || retryAt?.let { now < it } == true) return
+        retryAt = null
         val error = scanner.start(
             onPacket = { packet ->
                 forwarder.offer(packet)
                 update { receive(packet, SystemClock.elapsedRealtime()) }
             },
-            onFailure = { reason ->
-                scanRequested = false
+            onFailure = { reason, retryable ->
+                scanRequested = retryable
+                if (retryable) retryAt = SystemClock.elapsedRealtime() + 30_000L
                 forwarder.stop()
-                update { setScanning(false, reason) }
+                update { setScanning(false, if (retryable) "$reason。30 秒后自动重试" else reason) }
             },
         )
         if (error != null) scanRequested = false
         update { setScanning(error == null, error) }
-        if (error == null) resumeForwarding()
+        if (error == null) {
+            scanRecovery.started(now)
+            resumeForwarding()
+        }
     }
 
-    fun refreshDiscovery() {
+    fun rescanDiscovery() {
         val now = SystemClock.elapsedRealtime()
         update { refreshDiscovery(now) }
+        retryScan()
     }
 
     fun retryScan() {
         forwarder.stop()
         scanner.stop()
-        update { setScanning(false) }
         startScan()
     }
 
-    private fun retrySilentTarget(now: Long) {
-        if (!foreground || !scanner.isScanning) return
-        val target = state.value.target ?: return
-        val lastSeen = target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis
-        if (retriedSince == lastSeen || now - maxOf(lastSeen, scanStartedAt) < 15_000L) return
-        // One restart per outage avoids looping while the sensor is out of range or powered off.
-        retriedSince = lastSeen
-        retryScan()
+    private fun maintainScan(now: Long) {
+        if (!foreground || !scanRequested) return
+        if (!scanner.isScanning) {
+            if (retryAt?.let { now >= it } == true) startScan()
+            return
+        }
+        val snapshot = state.value
+        val target = snapshot.target?.takeUnless { snapshot.screen == Screen.DEVICES }
+        val lastSeen = if (target != null) {
+            target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis
+        } else {
+            (snapshot.devices.asSequence() + snapshot.previousDevices.asSequence())
+                .filter { it.type == "SC02" }
+                .maxOfOrNull { it.lastSeenElapsedMillis } ?: 0L
+        }
+        if (scanRecovery.shouldRestart(now, lastSeen)) retryScan()
     }
 
     fun stopScan() {
         scanRequested = false
+        retryAt = null
         forwarder.stop()
         scanner.stop()
         update { setScanning(false) }
@@ -171,6 +187,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     fun onPermissionDenied() {
         scanRequested = false
+        retryAt = null
         forwarder.stop()
         update { setScanning(false, "扫描权限未授予。可重试，或在应用设置中授权") }
     }
@@ -198,6 +215,9 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
     fun showDevices() = update { showDevices() }
     fun inspect(id: Long?) = update { inspect(id) }
+    internal fun changeDeviceFilters(change: (DeviceFilters) -> DeviceFilters) {
+        changeSettings { it.copy(deviceFilters = change(it.deviceFilters)) }
+    }
     fun setHistoryLimit(limit: Int) {
         update { setHistoryLimit(limit) }
         changeSettings { it.copy(historyLimit = limit) }

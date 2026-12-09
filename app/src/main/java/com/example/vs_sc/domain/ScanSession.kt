@@ -199,7 +199,7 @@ internal class ScanSession {
     private fun capture(packet: Advertisement, target: TargetSession, nowElapsed: Long): CapturedPacket {
         val result = ProtocolDecoder.decode(target.device.type, AdStructureParser.parse(packet.raw))
         val captured = CapturedPacket(++nextPacketId, packet, target.device.type, result)
-        val telemetry = if (result.isTelemetry && result.status == PacketStatus.SUCCESS) captured else
+        val telemetry = if (result.isTelemetry) captured else
             target.liveTelemetry?.takeIf { nowElapsed - it.advertisement.receivedAtElapsedMillis < BROADCAST_TIMEOUT_MS }
         val identifiedTelemetry = result.isTelemetry && result.protocol != null
         val updatedDevice = target.device.copy(

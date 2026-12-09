@@ -39,7 +39,7 @@ class BleScanner(private val context: Context) {
     val isScanning: Boolean get() = activeCallback != null
 
     @SuppressLint("MissingPermission")
-    fun start(onPacket: (Advertisement) -> Unit, onFailure: (String) -> Unit): String? {
+    fun start(onPacket: (Advertisement) -> Unit, onFailure: (reason: String, retryable: Boolean) -> Unit): String? {
         if (activeCallback != null) return null
         if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
             return "此手机不支持 BLE 扫描"
@@ -75,7 +75,13 @@ class BleScanner(private val context: Context) {
                         SCAN_FAILED_SCANNING_TOO_FREQUENTLY -> "扫描启动过于频繁，请稍后重试"
                         else -> "系统返回未知错误"
                     }
-                    onFailure("扫描失败（$errorCode）：$reason")
+                    onFailure("扫描失败（$errorCode）：$reason", errorCode in setOf(
+                        SCAN_FAILED_ALREADY_STARTED,
+                        SCAN_FAILED_APPLICATION_REGISTRATION_FAILED,
+                        SCAN_FAILED_INTERNAL_ERROR,
+                        SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES,
+                        SCAN_FAILED_SCANNING_TOO_FREQUENTLY,
+                    ))
                 } }
 
                 private fun deliver(result: ScanResult) {
@@ -93,7 +99,7 @@ class BleScanner(private val context: Context) {
                     if (activeCallback !== callback || intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
                     if (!adapter.isEnabled) {
                         stop()
-                        onFailure("蓝牙已关闭。请开启蓝牙后重新扫描")
+                        onFailure("蓝牙已关闭。请开启蓝牙后重新扫描", false)
                     }
                 }
             }

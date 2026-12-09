@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.vs_sc.data.settings.DeviceFilters
 import com.example.vs_sc.domain.AnalyzerState
 import com.example.vs_sc.domain.DiscoveredDevice
 
@@ -44,19 +45,19 @@ private val deviceTabs = listOf(Mark.Bluetooth to "设备列表", Mark.Clock to 
 @Composable
 internal fun DeviceListScreen(
     state: AnalyzerState,
+    filters: DeviceFilters,
+    changeFilters: ((DeviceFilters) -> DeviceFilters) -> Unit,
     startScan: () -> Unit,
     stopScan: () -> Unit,
     select: (String) -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(0) }
-    var showSc by rememberSaveable { mutableStateOf(true) }
-    var showSm by rememberSaveable { mutableStateOf(true) }
-    var parseableOnly by rememberSaveable { mutableStateOf(false) }
     val devices = if (tab == 0) state.devices else state.previousDevices
     val scCount = devices.count { it.type == "SC02" }
     val smCount = devices.size - scCount
     val visible = devices.filter {
-        (if (it.type == "SC02") showSc else showSm) && (!parseableOnly || it.supportsParsing)
+        (if (it.type == "SC02") filters.showSc02 else filters.showSm02) &&
+            (!filters.parseableOnly || it.supportsParsing)
     }
     Column(Modifier.fillMaxSize()) {
         AnalyzerTabs(deviceTabs, tab) { tab = it }
@@ -99,15 +100,21 @@ internal fun DeviceListScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            DeviceFilter("SC02($scCount)", showSc) { showSc = it }
-            DeviceFilter("SM02($smCount)", showSm) { showSm = it }
+            DeviceFilter("SC02($scCount)", filters.showSc02) { checked ->
+                changeFilters { it.copy(showSc02 = checked) }
+            }
+            DeviceFilter("SM02($smCount)", filters.showSm02) { checked ->
+                changeFilters { it.copy(showSm02 = checked) }
+            }
             Row(
-                Modifier.toggleable(parseableOnly, role = Role.Switch, onValueChange = { parseableOnly = it }),
+                Modifier.toggleable(filters.parseableOnly, role = Role.Switch, onValueChange = { checked ->
+                    changeFilters { it.copy(parseableOnly = checked) }
+                }),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text("只显示可解析", style = MaterialTheme.typography.labelSmall)
-                Switch(checked = parseableOnly, onCheckedChange = null)
+                Switch(checked = filters.parseableOnly, onCheckedChange = null)
             }
         }
         LazyColumn(

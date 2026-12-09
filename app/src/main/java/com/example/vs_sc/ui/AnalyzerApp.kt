@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.vs_sc.data.ble.hexByte
 import com.example.vs_sc.data.history.ExportFormat
+import com.example.vs_sc.data.settings.DeviceFilters
 import com.example.vs_sc.domain.Screen
 import com.example.vs_sc.ui.mqtt.MqttForwardScreen
 import java.text.SimpleDateFormat
@@ -131,17 +132,20 @@ fun AnalyzerApp(
                 )
             }
             when (screen) {
-                Screen.DEVICES -> DeviceListScreen(
-                    state = state,
-                    startScan = {
-                        if (state.scanning) model.refreshDiscovery() else startScan()
-                    },
-                    stopScan = model::stopScan,
-                    select = {
-                        model.select(it)
-                        if (!state.scanning) startScan()
-                    },
-                )
+                Screen.DEVICES -> {
+                    val settings by model.settings.collectAsStateWithLifecycle()
+                    DeviceListScreen(
+                        state = state,
+                        filters = settings?.deviceFilters ?: DeviceFilters(),
+                        changeFilters = model::changeDeviceFilters,
+                        startScan = if (state.scanning) model::rescanDiscovery else startScan,
+                        stopScan = model::stopScan,
+                        select = {
+                            model.select(it)
+                            if (!state.scanning) startScan()
+                        },
+                    )
+                }
                 Screen.LIVE -> state.target?.let { target ->
                     key(target.device.address) {
                         LiveDataScreen(target, scanning = state.scanning)

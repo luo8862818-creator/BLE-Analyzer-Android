@@ -2,11 +2,13 @@ package com.example.vs_sc
 
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.vs_sc.data.ble.AdStructureParser
@@ -93,6 +95,22 @@ class AnalyzerInstrumentedTest {
         compose.onNodeWithText("跌倒").assertIsDisplayed()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("2234"))
         compose.onNodeWithText("2234").assertIsDisplayed()
+    }
+
+    @Test
+    fun debuggerFollowsNewPacketsAndDistinguishesPaddingFromAdBytes() {
+        val current = mutableStateOf(target)
+        show { ProtocolDebugScreen(current.value, 200, {}, {}, {}) }
+        compose.onNodeWithText("最新广播 · 第 1 包", substring = true).assertIsDisplayed()
+        val alarm = alarmPacket()
+        compose.runOnIdle { current.value = target.copy(history = listOf(alarm, packet), received = 2) }
+        compose.onNodeWithText("报警数据广播（协议 0x02）").assertIsDisplayed()
+        compose.onNodeWithText("最新广播 · 第 2 包", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("原始广播数据（31 字节）").assertIsDisplayed()
+        compose.onNodeWithText("AD 数据 31 字节 · Android 返回 62 字节（含 31 字节补零）").assertIsDisplayed()
+        compose.onNodeWithText("原始数据").performClick()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("原始广播数据（62 字节）"))
+        compose.onNodeWithText(alarm.advertisement.raw.hex()).assertIsDisplayed()
     }
 
     private fun alarmPacket(): CapturedPacket {
