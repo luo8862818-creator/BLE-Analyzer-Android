@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.vs_sc.data.ble.BleScanScope
 import com.example.vs_sc.data.mqtt.DEFAULT_MQTT_TOPIC
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +24,17 @@ internal data class DeviceFilters(
     val showSc02: Boolean = true,
     val showSm02: Boolean = true,
     val parseableOnly: Boolean = false,
-)
+) {
+    val scanDeviceNames: List<String> get() = buildList {
+        if (showSc02) add("SC02")
+        if (showSm02) add("SM02")
+    }
+
+    fun scanScope(targetType: String?, targetAddress: String?): BleScanScope {
+        val names = scanDeviceNames
+        return BleScanScope(names, targetAddress.takeIf { targetType in names })
+    }
+}
 
 internal data class AnalyzerSettings(
     val broker: String? = null,

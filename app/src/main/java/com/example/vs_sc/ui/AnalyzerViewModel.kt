@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.vs_sc.data.ble.BleScanScope
 import com.example.vs_sc.data.ble.BleScanner
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
@@ -17,6 +18,7 @@ import com.example.vs_sc.data.mqtt.MqttForwarder
 import com.example.vs_sc.data.settings.AnalyzerSettings
 import com.example.vs_sc.data.settings.AnalyzerSettingsStore
 import com.example.vs_sc.data.settings.DeviceFilters
+import com.example.vs_sc.domain.AnalyzerState
 import com.example.vs_sc.domain.CapturedPacket
 import com.example.vs_sc.domain.PacketMetrics
 import com.example.vs_sc.domain.PacketPipeline
@@ -177,9 +179,12 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         scanRequested = true
         val now = SystemClock.elapsedRealtime()
         if (!foreground || scanner.isScanning || retryAt?.let { now < it } == true) return
+        val scope = scanScope(state.value) ?: return
+        if (scope.deviceNames.isEmpty()) return
         if (retryAt != null) scanDiagnostics.restart(now, "扫描失败后重试")
         retryAt = null
         val error = scanner.start(
+            scope = scope,
             onPacket = { packet ->
                 metrics.receive(packet)
                 scanDiagnostics.packet(packet.callbackElapsedNanos / 1_000_000)
@@ -201,7 +206,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         update { setScanning(error == null, error) }
         if (error == null) {
             scanRecovery.started(now)
-            scanDiagnostics.started(SystemClock.elapsedRealtime())
+            scanDiagnostics.started(SystemClock.elapsedRealtime(), scope)
             resumeForwarding()
         }
     }
@@ -225,21 +230,41 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     private fun maintainScan(now: Long) {
         if (!foreground || !scanRequested) return
-        if (!scanner.isScanning) {
-            if (retryAt?.let { now >= it } == true) startScan()
+        val snapshot = state.value
+        val scope = scanScope(snapshot) ?: return
+        if (scope.deviceNames.isEmpty()) {
+            if (scanner.isScanning || snapshot.scanning) {
+                forwarder.stop()
+                scanner.stop()
+                scanDiagnostics.stopped(now, "未选择扫描类型")
+                update { setScanning(false) }
+            }
             return
         }
-        val snapshot = state.value
-        val target = snapshot.target?.takeUnless { snapshot.screen == Screen.DEVICES }
+        if (!scanner.isScanning) {
+            startScan()
+            return
+        }
+        if (scanner.activeScope != scope) {
+            restartScan("扫描范围变更")
+            return
+        }
+        val target = snapshot.target?.takeIf { snapshot.screen != Screen.DEVICES && it.device.address == scope.targetAddress }
         val lastSeen = if (target != null) {
             maxOf(metrics.lastSeenMillis(target.device.address) ?: 0,
                 target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis)
         } else {
             (snapshot.devices.asSequence() + snapshot.previousDevices.asSequence())
-                .filter { it.type == "SC02" }
+                .filter { it.type in scope.deviceNames }
                 .maxOfOrNull { it.lastSeenElapsedMillis } ?: 0L
         }
         scanRecovery.restartReason(now, lastSeen)?.let(::restartScan)
+    }
+
+    private fun scanScope(snapshot: AnalyzerState): BleScanScope? {
+        val filters = savedSettings.value?.deviceFilters ?: return null
+        val target = snapshot.target?.device
+        return filters.scanScope(target?.type, target?.address)
     }
 
     fun stopScan() {
@@ -323,7 +348,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     private fun resumeForwarding() {
         val approved = forwardingApproval
-        if (approved != null && foreground && scanner.isScanning) {
+        if (approved != null && foreground && scanner.activeScope?.targetAddress == approved) {
             forwarder.setEnabled(true, approved)
         }
     }
@@ -386,7 +411,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         resetMetrics()
         val scanning = scanDiagnostics.snapshot(SystemClock.elapsedRealtime())
         recorder.scan(mapOf("event" to "RECORDING_START", "foreground" to scanning.foreground,
-            "running" to scanning.running, "segment" to scanning.segments))
+            "running" to scanning.running, "segment" to scanning.segments) + scanner.activeScope?.fields().orEmpty())
     }
 
     internal fun stopRecording() = recorder.stop()

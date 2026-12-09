@@ -1,5 +1,7 @@
 package com.example.vs_sc.domain
 
+import com.example.vs_sc.data.ble.BleScanScope
+
 internal data class ScanEvent(
     val event: String,
     val elapsedMillis: Long,
@@ -7,11 +9,12 @@ internal data class ScanEvent(
     val segment: Long,
     val reason: String?,
     val callbackGapMillis: Long?,
+    val scope: BleScanScope? = null,
 ) {
     fun fields(): Map<String, Any?> = mapOf(
         "event" to event, "elapsedMillis" to elapsedMillis, "wallMillis" to wallMillis,
         "segment" to segment, "reason" to reason, "callbackGapMillis" to callbackGapMillis,
-    )
+    ) + scope?.fields().orEmpty()
 }
 
 internal data class ScanDiagnosticsSnapshot(
@@ -48,11 +51,11 @@ internal class ScanDiagnostics(
     private var lastRestore: ScanEvent? = null
     private val events = ArrayDeque<ScanEvent>()
 
-    fun started(now: Long) {
+    fun started(now: Long, scope: BleScanScope? = null) {
         runStarted = now
         segment++
         waitingFirstCallback = true
-        add("START", now, if (awaitingRecovery) restartReason else null)
+        add("START", now, if (awaitingRecovery) restartReason else null, scope = scope)
     }
 
     fun stopped(now: Long, reason: String) {
@@ -91,8 +94,8 @@ internal class ScanDiagnostics(
         segment, restartCount, failures, restartReason, lastStop, lastRestore, lastGap, events.toList(),
     )
 
-    private fun add(event: String, elapsed: Long, reason: String?, gap: Long? = null): ScanEvent {
-        val entry = ScanEvent(event, elapsed, wallMillis(), segment, reason, gap)
+    private fun add(event: String, elapsed: Long, reason: String?, gap: Long? = null, scope: BleScanScope? = null): ScanEvent {
+        val entry = ScanEvent(event, elapsed, wallMillis(), segment, reason, gap, scope)
         if (events.size == 256) events.removeFirst()
         events.addLast(entry)
         record(entry)

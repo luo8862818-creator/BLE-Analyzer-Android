@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
@@ -21,7 +22,7 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 
-class BleScanner(private val context: Context) {
+internal class BleScanner(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var sequence = 0L
     val requiredPermission: String
@@ -38,10 +39,17 @@ class BleScanner(private val context: Context) {
     private var activeCallback: ScanCallback? = null
     private var stateReceiver: BroadcastReceiver? = null
     val isScanning: Boolean get() = activeCallback != null
+    var activeScope: BleScanScope? = null
+        private set
 
     @SuppressLint("MissingPermission")
-    fun start(onPacket: (Advertisement) -> Unit, onFailure: (reason: String, retryable: Boolean) -> Unit): String? {
+    fun start(
+        scope: BleScanScope,
+        onPacket: (Advertisement) -> Unit,
+        onFailure: (reason: String, retryable: Boolean) -> Unit,
+    ): String? {
         if (activeCallback != null) return null
+        require(scope.deviceNames.isNotEmpty())
         if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
             return "此手机不支持 BLE 扫描"
         }
@@ -117,12 +125,13 @@ class BleScanner(private val context: Context) {
             stateReceiver = receiver
             activeScan = scanner
             activeCallback = callback
+            activeScope = scope
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
                 .setReportDelay(0)
                 .build()
-            scanner.startScan(null, settings, callback)
+            scanner.startScan(scope.androidFilters(), settings, callback)
         } catch (_: SecurityException) {
             stop()
             return "系统拒绝蓝牙扫描权限。请检查应用权限后重试"
@@ -139,6 +148,7 @@ class BleScanner(private val context: Context) {
         val scanner = activeScan
         activeCallback = null
         activeScan = null
+        activeScope = null
         stateReceiver?.let(context::unregisterReceiver)
         stateReceiver = null
         if (callback != null) {
@@ -151,4 +161,10 @@ class BleScanner(private val context: Context) {
             }
         }
     }
+}
+
+internal fun BleScanScope.androidFilters(): List<ScanFilter> = buildList {
+    deviceNames.forEach { name -> add(ScanFilter.Builder().setDeviceName(name).build()) }
+    // The selected device may send telemetry or alarms without a local name in the packet.
+    targetAddress?.let { address -> add(ScanFilter.Builder().setDeviceAddress(address).build()) }
 }

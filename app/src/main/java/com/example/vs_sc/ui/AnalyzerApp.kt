@@ -62,6 +62,8 @@ fun AnalyzerApp(
     exportDiagnostics: (String) -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val filters = settings?.deviceFilters ?: DeviceFilters()
     val snackbar = remember { SnackbarHostState() }
     val view = LocalView.current
     val keepListening = state.scanning
@@ -98,6 +100,7 @@ fun AnalyzerApp(
                 },
                 back = if (screen == Screen.DEVICES) null else back,
                 scanAction = if (state.scanning) model::stopScan else startScan,
+                scanActionEnabled = state.scanning || filters.scanDeviceNames.isNotEmpty(),
                 scanning = state.scanning,
                 retry = if (screen != Screen.DEVICES && state.scanning) model::retryScan else null,
             )
@@ -135,10 +138,9 @@ fun AnalyzerApp(
             }
             when (screen) {
                 Screen.DEVICES -> {
-                    val settings by model.settings.collectAsStateWithLifecycle()
                     DeviceListScreen(
                         state = state,
-                        filters = settings?.deviceFilters ?: DeviceFilters(),
+                        filters = filters,
                         changeFilters = model::changeDeviceFilters,
                         startScan = if (state.scanning) model::rescanDiscovery else startScan,
                         stopScan = model::stopScan,
@@ -164,7 +166,6 @@ fun AnalyzerApp(
                     val connection by model.mqttConnection.collectAsStateWithLifecycle()
                     val forwarding by model.mqttForwarding.collectAsStateWithLifecycle()
                     val topic by model.mqttPublishTopic.collectAsStateWithLifecycle()
-                    val settings by model.settings.collectAsStateWithLifecycle()
                     MqttForwardScreen(
                         state.target, connection, connectMqtt, model::disconnectMqtt,
                         state.scanning, forwarding, model::setMqttForwarding,
@@ -181,6 +182,7 @@ private fun AnalyzerHeader(
     title: String,
     back: (() -> Unit)?,
     scanAction: () -> Unit,
+    scanActionEnabled: Boolean,
     scanning: Boolean,
     retry: (() -> Unit)?,
 ) {
@@ -206,6 +208,7 @@ private fun AnalyzerHeader(
                 }
                 DropdownMenuItem(
                     text = { Text(if (scanning) "停止扫描" else "开始扫描") },
+                    enabled = scanActionEnabled,
                     onClick = { open = false; scanAction() },
                 )
             }

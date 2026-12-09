@@ -1,5 +1,6 @@
 package com.example.vs_sc
 
+import com.example.vs_sc.data.ble.BleScanScope
 import com.example.vs_sc.domain.ScanDiagnostics
 import com.example.vs_sc.domain.ScanEvent
 import org.junit.Assert.assertEquals
@@ -12,8 +13,9 @@ class ScanDiagnosticsTest {
     fun recoveryRecordsBothSegmentsAndFirstCallbackAndExcludesBackgroundTime() {
         val events = mutableListOf<ScanEvent>()
         val diagnostics = ScanDiagnostics({ 500_000L }, events::add)
+        val scope = BleScanScope(listOf("SC02"), "48:52:FF:00:00:22")
         diagnostics.foreground = true
-        diagnostics.started(100)
+        diagnostics.started(100, scope)
         diagnostics.packet(110)
         diagnostics.packet(200)
         diagnostics.restart(220, "周期性重建")
@@ -32,6 +34,8 @@ class ScanDiagnosticsTest {
         assertEquals("后台停止扫描", snapshot.lastStopped?.reason)
         assertEquals(listOf("START", "FIRST_CALLBACK", "RESTART", "STOP", "START", "FIRST_CALLBACK", "STOP"),
             events.map { it.event })
+        assertEquals(scope.deviceNames, events.first().fields()["scanDeviceNames"])
+        assertEquals(scope.targetAddress, events.first().fields()["scanTargetAddress"])
         assertFalse(snapshot.running)
         assertFalse(snapshot.foreground)
     }

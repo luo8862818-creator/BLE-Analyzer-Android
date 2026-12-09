@@ -55,6 +55,7 @@ internal fun DeviceListScreen(
     val devices = if (tab == 0) state.devices else state.previousDevices
     val scCount = devices.count { it.type == "SC02" }
     val smCount = devices.size - scCount
+    val scanNames = filters.scanDeviceNames.joinToString(" / ")
     val visible = devices.filter {
         (if (it.type == "SC02") filters.showSc02 else filters.showSm02) &&
             (!filters.parseableOnly || it.supportsParsing)
@@ -83,7 +84,7 @@ internal fun DeviceListScreen(
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            "发现 ${devices.size} 台设备（SC02: $scCount，SM02: $smCount）",
+                            "发现 ${visible.size} 台设备",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -125,10 +126,11 @@ internal fun DeviceListScreen(
             if (visible.isEmpty()) item {
                 Panel {
                     Text(when {
-                        devices.isNotEmpty() -> "当前筛选下没有设备"
+                        scanNames.isEmpty() -> "请选择要扫描的设备类型"
                         tab == 1 -> "本次会话暂无离线设备"
-                        state.scanning -> "正在查找附近的 SC02 和 SM02"
-                        else -> "开始扫描以查找附近的 SC02 和 SM02"
+                        filters.parseableOnly && devices.isNotEmpty() -> "当前筛选下没有设备"
+                        state.scanning -> "正在查找附近的 $scanNames"
+                        else -> "开始扫描以查找附近的 $scanNames"
                     })
                 }
             }
@@ -139,6 +141,7 @@ internal fun DeviceListScreen(
         Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
             Button(
                 onClick = { tab = 0; startScan() },
+                enabled = scanNames.isNotEmpty(),
                 modifier = Modifier.navigationBarsPadding().fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 10.dp).height(50.dp),
                 shape = RoundedCornerShape(13.dp),
