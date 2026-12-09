@@ -195,12 +195,14 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     fun select(address: String) {
         val selectedAt = SystemClock.elapsedRealtime()
         forwarder.stop()
+        // A device selection is a new forwarding session. Require the user to
+        // explicitly enable MQTT forwarding again for the newly selected device.
+        changeSettings { it.copy(lastSelectedAddress = address, autoForward = false) }
         update {
             val previous = state.target
             select(address, selectedAt)
             if (state.target !== previous) {
                 forwarder.select(state.target?.device?.address)
-                viewModelScope.launch { changeSettings { it.copy(lastSelectedAddress = address) } }
             }
         }
     }
