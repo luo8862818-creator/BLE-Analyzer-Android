@@ -28,13 +28,21 @@ internal fun ByteArray.advertisementLength(): Int {
     return size
 }
 
-data class Advertisement(
+class Advertisement(
     val address: String,
     val rssi: Int,
     val receivedAtMillis: Long,
     val receivedAtElapsedMillis: Long,
-    val raw: ByteArray,
-)
+    raw: ByteArray,
+    val appSequence: Long = 0,
+    val deviceName: String? = null,
+    val scanTimestampNanos: Long = receivedAtElapsedMillis * 1_000_000L,
+    val callbackElapsedNanos: Long = receivedAtElapsedMillis * 1_000_000L,
+    val callbackWallTimeMillis: Long = receivedAtMillis,
+) {
+    private val bytes = raw.copyOf()
+    val raw: ByteArray get() = bytes.copyOf()
+}
 
 data class AdStructure(val offset: Int, val length: Int, val type: Int, val data: ByteArray) {
     val meaning: String get() = when (type) {

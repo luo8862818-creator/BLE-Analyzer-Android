@@ -3,7 +3,10 @@ package com.example.vs_sc.data.mqtt
 import com.example.vs_sc.data.ble.Advertisement
 import com.example.vs_sc.data.ble.advertisementLength
 import com.example.vs_sc.data.ble.hex
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -20,7 +23,7 @@ private fun topicError(topic: String): String? = when {
 }
 
 internal enum class PublishStatus(val label: String) {
-    SUBMITTED("客户端已提交"), FAILED("失败"),
+    COMPLETED("客户端已完成"), FAILED("失败"),
 }
 
 internal data class PublishRecord(
@@ -37,30 +40,58 @@ internal data class PublishRecord(
     val hexSummary: String get() = if (raw.size <= 20) rawHex else "${raw.copyOf(20).hex()} …"
 }
 
-internal data class MqttForwarding(
-    val address: String? = null,
-    val enabled: Boolean = false,
+internal data class MqttPublishStats(
     val attempts: Long = 0,
     val submitted: Long = 0,
+    val completed: Long = 0,
     val failed: Long = 0,
     val busy: Long = 0,
     val unavailable: Long = 0,
     val invalid: Long = 0,
+    val cancelled: Long = 0,
+    val pending: Int = 0,
+    val peak: Int = 0,
+) {
+    val skipped get() = busy + unavailable + invalid + cancelled
+}
+
+internal data class MqttForwarding(
+    val address: String? = null,
+    val enabled: Boolean = false,
+    val stats: MqttPublishStats = MqttPublishStats(),
     val lastAttemptAt: Long? = null,
     val records: List<PublishRecord> = emptyList(),
 ) {
-    val skipped get() = busy + unavailable + invalid
+    val attempts get() = stats.attempts
+    val submitted get() = stats.submitted
+    val failed get() = stats.failed
+    val busy get() = stats.busy
+    val unavailable get() = stats.unavailable
+    val invalid get() = stats.invalid
+    val skipped get() = stats.skipped
 }
 
-// Scan callbacks hand off to Paho before protocol decoding. The lock orders the handoff
-// against selection changes on the analyzer worker.
 internal class MqttForwarder(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     private val mqtt: MqttClientManager,
     savedTopic: String? = null,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val publish: (String, ByteArray, MqttConnection, (String?) -> Unit) -> Boolean = mqtt::publish,
     private val elapsedMillis: () -> Long,
 ) {
-    private class Work(val record: PublishRecord, val connection: MqttConnection, val selection: Long)
+    private class Work(
+        val ad: Advertisement,
+        val topic: String,
+        val deviceNameHex: String,
+        val connection: MqttConnection,
+        val selection: Long,
+        val activation: Long,
+    ) {
+        var record: PublishRecord? = null
+        var returned = false
+        var callbackArrived = false
+        var callbackError: String? = null
+    }
 
     private val lock = Any()
     private val forwarding = MutableStateFlow(MqttForwarding())
@@ -69,16 +100,22 @@ internal class MqttForwarder(
     val topic = publishTopic.asStateFlow()
     private var enabledSince: Long? = null
     private var selection = 0L
+    private var activation = 0L
     private var deviceNameHex = ""
     private val pending = mutableSetOf<Work>()
+    private val queue = Channel<Work>(MAX_PENDING_PUBLISHES)
+    private var totals = MqttPublishStats()
 
     init {
+        scope.launch(dispatcher) {
+            for (work in queue) send(work)
+        }
         scope.launch {
             mqtt.state.collect {
                 synchronized(lock) {
                     val connection = mqtt.state.value
-                    pending.filter { it.connection !== connection }.forEach {
-                        finish(it, PublishStatus.FAILED, "连接已断开，未确认客户端提交")
+                    pending.filter { it.returned && it.connection !== connection }.forEach {
+                        finish(it, "连接已断开，客户端未报告发布完成")
                     }
                 }
             }
@@ -88,6 +125,7 @@ internal class MqttForwarder(
     fun select(address: String?) = synchronized(lock) {
         enabledSince = null
         selection++
+        activation++
         deviceNameHex = address?.let(MqttPayload::deviceNameHex).orEmpty()
         forwarding.value = MqttForwarding(address)
     }
@@ -112,6 +150,7 @@ internal class MqttForwarder(
 
     fun stop(): Unit = synchronized(lock) {
         enabledSince = null
+        activation++
         if (forwarding.value.enabled) forwarding.value = forwarding.value.copy(enabled = false)
     }
 
@@ -121,43 +160,102 @@ internal class MqttForwarder(
         if (ad.address != current.address || ad.receivedAtElapsedMillis < startedAt) return
         val connection = mqtt.state.value
         if (!connection.connected) {
-            forwarding.value = current.copy(unavailable = current.unavailable + 1)
-            return
-        }
-        val length = ad.raw.advertisementLength()
-        if (length == 0) {
-            forwarding.value = current.copy(invalid = current.invalid + 1)
+            count(selection) { copy(unavailable = unavailable + 1) }
             return
         }
         if (pending.size >= MAX_PENDING_PUBLISHES) {
-            forwarding.value = current.copy(busy = current.busy + 1)
+            count(selection) { copy(busy = busy + 1) }
             return
         }
-        val json = MqttPayload.encode(ad, length, deviceNameHex)
-        val record = PublishRecord(
-            System.currentTimeMillis(), ad.address, ad.rssi, publishTopic.value, ad.raw, json, PublishStatus.SUBMITTED,
-        )
-        val work = Work(record, connection, selection)
+        val work = Work(ad, publishTopic.value, deviceNameHex, connection, selection, activation)
         pending.add(work)
-        val submitted = try {
-            mqtt.publish(record.topic, json.toByteArray(Charsets.UTF_8)) { error ->
-                synchronized(lock) { finish(work, if (error == null) PublishStatus.SUBMITTED else PublishStatus.FAILED, error) }
+        if (queue.trySend(work).isSuccess) {
+            count(selection) { copy(pending = pending + 1, peak = maxOf(peak, pending + 1)) }
+        } else {
+            pending.remove(work)
+            count(selection) { copy(busy = busy + 1) }
+        }
+    }
+
+    fun sessionStats(): MqttPublishStats = synchronized(lock) { totals }
+
+    private fun send(work: Work) {
+        val raw = work.ad.raw
+        val length = raw.advertisementLength()
+        val json = if (length > 0) MqttPayload.encode(work.ad, length, work.deviceNameHex) else null
+        val message = synchronized(lock) {
+            when {
+                work.activation != activation -> {
+                    release(work)
+                    count(work.selection) { copy(cancelled = cancelled + 1) }
+                    return
+                }
+                work.connection !== mqtt.state.value -> {
+                    release(work)
+                    count(work.selection) { copy(unavailable = unavailable + 1) }
+                    return
+                }
+                json == null -> {
+                    release(work)
+                    count(work.selection) { copy(invalid = invalid + 1) }
+                    return
+                }
+            }
+            val time = System.currentTimeMillis()
+            val record = PublishRecord(
+                time, work.ad.address, work.ad.rssi, work.topic, raw, json, PublishStatus.COMPLETED,
+            )
+            work.record = record
+            count(work.selection) { copy(attempts = attempts + 1) }
+            forwarding.value = forwarding.value.copy(lastAttemptAt = time)
+            record
+        }
+        val accepted = try {
+            publish(work.topic, message.json.toByteArray(Charsets.UTF_8), work.connection) { error ->
+                synchronized(lock) {
+                    work.callbackArrived = true
+                    work.callbackError = error
+                    if (work.returned) finish(work, error)
+                }
             }
         } catch (_: MqttException) {
             false
         }
-        val updated = forwarding.value
-        forwarding.value = updated.copy(attempts = updated.attempts + 1, lastAttemptAt = record.time)
-        if (!submitted) finish(work, PublishStatus.FAILED, "MQTT 客户端未能提交广播")
+        synchronized(lock) {
+            work.returned = true
+            if (accepted) count(work.selection) { copy(submitted = submitted + 1) }
+            when {
+                !accepted -> finish(work, "MQTT 客户端未能提交广播")
+                work.callbackArrived -> finish(work, work.callbackError)
+                work.connection !== mqtt.state.value -> finish(work, "连接已断开，客户端未报告发布完成")
+            }
+        }
     }
 
-    private fun finish(work: Work, status: PublishStatus, reason: String?) {
-        if (!pending.remove(work) || selection != work.selection) return
+    private fun count(selected: Long, change: MqttPublishStats.() -> MqttPublishStats) {
+        totals = change(totals)
+        if (selection == selected) {
+            val current = forwarding.value
+            forwarding.value = current.copy(stats = change(current.stats))
+        }
+    }
+
+    private fun release(work: Work): Boolean {
+        if (!pending.remove(work)) return false
+        count(work.selection) { copy(pending = pending - 1) }
+        return true
+    }
+
+    private fun finish(work: Work, reason: String?) {
+        if (!release(work)) return
+        count(work.selection) {
+            if (reason == null) copy(completed = completed + 1) else copy(failed = failed + 1)
+        }
+        if (selection != work.selection) return
         val current = forwarding.value
+        val status = if (reason == null) PublishStatus.COMPLETED else PublishStatus.FAILED
         forwarding.value = current.copy(
-            submitted = current.submitted + if (status == PublishStatus.SUBMITTED) 1 else 0,
-            failed = current.failed + if (status == PublishStatus.FAILED) 1 else 0,
-            records = listOf(work.record.copy(status = status, reason = reason)) + current.records.take(MAX_RECORDS - 1),
+            records = listOf(work.record!!.copy(status = status, reason = reason)) + current.records.take(MAX_RECORDS - 1),
         )
     }
 

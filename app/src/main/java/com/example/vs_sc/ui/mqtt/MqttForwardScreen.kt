@@ -352,7 +352,7 @@ private fun RecentRecords(records: List<PublishRecord>) {
         }
         for (record in if (showAll) records else records.take(1)) {
             val tint = when (record.status) {
-                PublishStatus.SUBMITTED -> ReceivingGreen
+                PublishStatus.COMPLETED -> ReceivingGreen
                 PublishStatus.FAILED -> MaterialTheme.colorScheme.error
             }
             Surface(

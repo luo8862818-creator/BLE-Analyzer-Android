@@ -115,8 +115,11 @@ class AnalyzerInstrumentedTest {
 
     private fun alarmPacket(): CapturedPacket {
         val raw = "02 01 06 05 09 53 43 30 32 03 03 53 43 11 16 53 43 02 01 00 06 3D 00 01 00 7A 08 BA FF FF FF"
-        val alarm = ad.copy(
+        val alarm = Advertisement(
+            address = ad.address,
+            rssi = ad.rssi,
             receivedAtMillis = ad.receivedAtMillis + 1,
+            receivedAtElapsedMillis = ad.receivedAtElapsedMillis,
             raw = raw.split(" ").map { it.toInt(16).toByte() }.toByteArray().copyOf(62),
         )
         return CapturedPacket(2, alarm, "SC02", ProtocolDecoder.decode("SC02", AdStructureParser.parse(alarm.raw)))

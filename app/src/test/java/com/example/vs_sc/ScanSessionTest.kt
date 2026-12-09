@@ -111,11 +111,14 @@ class ScanSessionTest {
         val newRaw = bytes(SC02_SAMPLE.replace("85 AE", "8F AE"))
         session.receive(ad("a", 5, raw = newRaw))
         session.receive(ad("a", 4))
+        assertEquals("34.3 ℃", session.state.target?.live?.result?.fields?.single { it.name == "温度" }?.value)
         session.receive(ad("a", 6), nowElapsed = 10_006)
         val target = session.state.target!!
-        assertEquals(2L, target.received)
+        assertEquals(4L, target.received)
+        assertEquals(listOf(6L, 4L, 5L, 3L), target.history.map { it.advertisement.receivedAtMillis })
         assertEquals(first.id, target.inspected?.id)
-        assertEquals("34.3 ℃", target.live?.result?.fields?.single { it.name == "温度" }?.value)
+        assertEquals(5L, target.latest?.advertisement?.receivedAtMillis)
+        assertNull(target.live)
         session.inspect(null)
         assertEquals(target.latest, session.state.target?.inspected)
     }

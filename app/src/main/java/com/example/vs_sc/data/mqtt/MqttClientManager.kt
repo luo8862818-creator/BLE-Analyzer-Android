@@ -47,7 +47,7 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
     private val connection = MutableStateFlow(MqttConnection(savedBroker))
     val state = connection.asStateFlow()
 
-    private var client: MqttAsyncClient? = null
+    @Volatile private var client: MqttAsyncClient? = null
     private var options: MqttConnectOptions? = null
     private var retry: Job? = null
     private var deadline: Job? = null
@@ -92,9 +92,9 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
 
     fun close() = release(sendDisconnect = true)
 
-    fun publish(topic: String, payload: ByteArray, completed: (String?) -> Unit): Boolean {
+    fun publish(topic: String, payload: ByteArray, expected: MqttConnection, completed: (String?) -> Unit): Boolean {
         val current = client ?: return false
-        if (!state.value.connected || !current.isConnected) return false
+        if (state.value !== expected || !expected.connected || !current.isConnected) return false
         current.publish(topic, payload, 0, false, null, object : IMqttActionListener {
             override fun onSuccess(token: IMqttToken?) {
                 completed(null)

@@ -12,6 +12,7 @@ import com.example.vs_sc.domain.Screen
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -23,6 +24,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.DataInputStream
 import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 
 class MqttForwarderTest {
     @Test
@@ -72,15 +75,15 @@ class MqttForwarderTest {
                     forward.setEnabled(true, FIRST)
                     assertTrue(forward.state.value.enabled)
                     now++
-                    val empty = ad(FIRST, now).copy(raw = byteArrayOf())
+                    val empty = Advertisement(FIRST, -56, 1_700_000_000_000, now, byteArrayOf())
                     forward.offer(empty)
-                    assertEquals(1L, forward.state.value.invalid)
+                    withTimeout(5_000) { forward.state.first { it.invalid == 1L } }
                     assertNull(scan.receive(ad(SECOND, now)))
                     forward.offer(ad(SECOND, now))
                     forward.offer(ad(FIRST, now))
                     val defaultTopic = "VS/UPLINK/GE/BROADCAST/4851FFFFFF01"
                     assertEquals(defaultTopic, peer.readPublish().first)
-                    withTimeout(5_000) { forward.state.first { it.submitted == 1L } }
+                    withTimeout(5_000) { forward.state.first { it.records.size == 1 } }
                     assertEquals(defaultTopic, forward.state.value.records.first().topic)
                     for (invalid in listOf("  ", "VS/+/data", "VS/#", "VS/\u0000/data", "VS/嗨".repeat(12_000), "VS/\uD800")) {
                         assertTrue(forward.setTopic(invalid) != null)
@@ -93,7 +96,7 @@ class MqttForwarderTest {
                     now += 200
                     forward.offer(ad(FIRST, now))
                     assertEquals(customTopic, peer.readPublish().first)
-                    withTimeout(5_000) { forward.state.first { it.submitted == 2L } }
+                    withTimeout(5_000) { forward.state.first { it.records.size == 2 } }
                     assertEquals(customTopic, forward.state.value.records.first().topic)
 
                     scan.showDevices()
@@ -111,7 +114,7 @@ class MqttForwarderTest {
                     now++
                     forward.offer(ad(SECOND, now))
                     assertEquals(customTopic, peer.readPublish().first)
-                    withTimeout(5_000) { forward.state.first { it.submitted == 1L } }
+                    withTimeout(5_000) { forward.state.first { it.records.size == 1 } }
                 }
                 withTimeout(5_000) { mqtt.state.first { it.status == MqttStatus.RECONNECTING } }
                 assertTrue(forward.state.value.enabled)
@@ -126,7 +129,7 @@ class MqttForwarderTest {
                     now++
                     forward.offer(ad(SECOND, now))
                     assertEquals("team/ble/broadcast", peer.readPublish().first)
-                    withTimeout(5_000) { forward.state.first { it.submitted == 2L } }
+                    withTimeout(5_000) { forward.state.first { it.records.size == 2 } }
                     forward.stop()
                     now += 300
                     forward.offer(ad(SECOND, now))
@@ -158,7 +161,7 @@ class MqttForwarderTest {
                     val stale = ad(FIRST, now - 1)
                     forward.offer(stale)
                     repeat(32) { index ->
-                        forward.offer(ad(FIRST, ++now).copy(rssi = -50 - index))
+                        forward.offer(ad(FIRST, ++now, rssi = -50 - index))
                     }
                     repeat(32) { index ->
                         val (topic, json) = peer.readPublish()
@@ -166,7 +169,7 @@ class MqttForwarderTest {
                         val device = JsonParser.parseString(json).asJsonObject.getAsJsonArray("device")[0].asJsonObject
                         assertEquals((-50 - index).toString(), device.get("rssi").asString)
                     }
-                    withTimeout(5_000) { forward.state.first { it.submitted == 32L } }
+                    withTimeout(5_000) { forward.state.first { it.stats.completed == 32L } }
                     peer.assertNoPublish()
                     val stats = forward.state.value
                     assertEquals(32L, stats.attempts)
@@ -178,6 +181,56 @@ class MqttForwarderTest {
             } finally {
                 mqtt.close()
                 owner.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun saturatedHandoffCancelsOldTargetAndTracksClientSubmissionFailure() = runBlocking {
+        MqttTestBroker().use { broker ->
+            val owner = CoroutineScope(coroutineContext + Job())
+            val endpoint = MqttBroker.parse(broker.address)!!
+            val mqtt = MqttClientManager(owner, endpoint)
+            val executor = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+            val gate = CountDownLatch(1)
+            executor.executor.execute { gate.await() }
+            val forward = MqttForwarder(owner, mqtt, dispatcher = executor,
+                publish = { _, _, _, _ -> false }, elapsedMillis = { 1_000L })
+            try {
+                mqtt.connect(endpoint, "", "")
+                broker.accept().use { peer ->
+                    peer.connect()
+                    withTimeout(5_000) { mqtt.state.first { it.connected } }
+                    forward.select(FIRST)
+                    forward.setEnabled(true, FIRST)
+                    repeat(70) { forward.offer(ad(FIRST, 1_001L + it)) }
+                    assertEquals(64, forward.sessionStats().pending)
+                    assertEquals(64, forward.sessionStats().peak)
+                    assertEquals(6L, forward.sessionStats().busy)
+                    forward.select(SECOND)
+                    forward.offer(ad(SECOND, 1_100))
+                    gate.countDown()
+                    withTimeout(5_000) {
+                        while (forward.sessionStats().cancelled < 64L) kotlinx.coroutines.delay(10)
+                    }
+                    assertEquals(0L, forward.sessionStats().attempts)
+                    forward.setEnabled(true, SECOND)
+                    forward.offer(ad(SECOND, 1_101))
+                    withTimeout(5_000) { forward.state.first { it.records.isNotEmpty() } }
+                    val stats = forward.sessionStats()
+                    assertEquals(64L, stats.cancelled)
+                    assertEquals(1L, stats.attempts)
+                    assertEquals(1L, stats.failed)
+                    assertEquals(0L, stats.submitted)
+                    assertEquals(0L, stats.completed)
+                    assertEquals(0, stats.pending)
+                    peer.assertNoPublish()
+                }
+            } finally {
+                gate.countDown()
+                mqtt.close()
+                owner.cancel()
+                executor.close()
             }
         }
     }
@@ -198,11 +251,11 @@ class MqttForwarderTest {
         }
     }
 
-    private fun ad(address: String, seen: Long): Advertisement {
+    private fun ad(address: String, seen: Long, rssi: Int = -56): Advertisement {
         val sample = "02 01 06 05 09 53 43 30 32 13 FF 56 53 02 01 01 00 06 3D A5 85 AE 90 00 10 20 10 05 00"
         val bytes = sample.split(' ').map { it.toInt(16).toByte() }.toByteArray().copyOf(62)
         bytes[61] = 0xFF.toByte()
-        return Advertisement(address, -56, 1_700_000_000_000, seen, bytes)
+        return Advertisement(address, rssi, 1_700_000_000_000, seen, bytes)
     }
 
     private companion object {

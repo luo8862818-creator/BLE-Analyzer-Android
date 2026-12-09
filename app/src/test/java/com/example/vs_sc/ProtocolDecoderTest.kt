@@ -182,6 +182,21 @@ class ProtocolDecoderTest {
     }
 
     @Test
+    fun dailyActivityAcceptsAllUnsignedValuesExceptTheSentinel() {
+        for (protocol in listOf(2, 3)) {
+            val template = if (protocol == 2) sampleCustom else sampleCustom + bytes("32 64")
+            for (value in listOf(0, 64_999, 65_000, 65_001, 65_534, 65_535)) {
+                val custom = template.copyOf()
+                custom[9] = (value ushr 8).toByte()
+                custom[10] = value.toByte()
+                val valid = value != 65_535
+                field(decode(sc02Raw(protocol, custom)), "日活动量", 9, custom.copyOfRange(9, 11).hex(),
+                    value.toString().takeIf { valid }, if (valid) FieldStatus.VALID else FieldStatus.INVALID)
+            }
+        }
+    }
+
+    @Test
     fun activityAndBatteryLookupCoversEveryNibbleAndTemperatureUsesBothRanges() {
         val activities = listOf("安静", "走路", "跑步", "平躺", "跌倒", "未知状态", "疑似跌倒", "倒立", "趴着", "左侧身", "右侧身")
         for (code in 0..15) {

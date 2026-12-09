@@ -29,6 +29,12 @@ class MainActivity : ComponentActivity() {
     private val createJson = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
         model.finishExport(it, ExportFormat.JSON)
     }
+    private val createRecording = registerForActivityResult(ActivityResultContracts.CreateDocument("application/x-ndjson")) {
+        model.finishRecordingExport(it)
+    }
+    private val createDiagnostics = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
+        model.finishDiagnosticsExport(it)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,6 +66,8 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
+                    exportRecording = { createRecording.launch(it) },
+                    exportDiagnostics = { createDiagnostics.launch(it) },
                 )
             }
         }

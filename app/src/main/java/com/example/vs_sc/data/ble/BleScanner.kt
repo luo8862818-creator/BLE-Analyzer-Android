@@ -23,6 +23,7 @@ import androidx.core.location.LocationManagerCompat
 
 class BleScanner(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var sequence = 0L
     val requiredPermission: String
         get() = when {
             Build.VERSION.SDK_INT >= 31 -> Manifest.permission.BLUETOOTH_SCAN
@@ -60,7 +61,7 @@ class BleScanner(private val context: Context) {
                 override fun onScanResult(callbackType: Int, result: ScanResult) = deliver(result)
 
                 override fun onBatchScanResults(results: List<ScanResult>) {
-                    results.sortedBy { it.timestampNanos }.forEach(::deliver)
+                    results.forEach(::deliver)
                 }
 
                 override fun onScanFailed(errorCode: Int) { mainHandler.post {
@@ -85,12 +86,18 @@ class BleScanner(private val context: Context) {
                 } }
 
                 private fun deliver(result: ScanResult) {
+                    val callbackNanos = SystemClock.elapsedRealtimeNanos()
                     if (activeCallback !== this) return
-                    val seen = result.timestampNanos / 1_000_000
-                    val age = (SystemClock.elapsedRealtime() - seen).coerceAtLeast(0)
+                    val wall = System.currentTimeMillis()
+                    val scanNanos = result.timestampNanos
+                    val seen = scanNanos.takeIf { it in 1..callbackNanos } ?: callbackNanos
+                    val record = result.scanRecord
                     onPacket(
-                        Advertisement(result.device.address, result.rssi, System.currentTimeMillis() - age, seen,
-                            result.scanRecord?.bytes?.copyOf() ?: byteArrayOf()),
+                        Advertisement(
+                            result.device.address, result.rssi, wall - (callbackNanos - seen) / 1_000_000,
+                            seen / 1_000_000, record?.bytes ?: byteArrayOf(), ++sequence, record?.deviceName,
+                            scanNanos, callbackNanos, wall,
+                        ),
                     )
                 }
             }

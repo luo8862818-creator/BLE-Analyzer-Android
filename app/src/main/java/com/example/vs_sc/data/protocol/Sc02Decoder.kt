@@ -161,6 +161,6 @@ internal object Sc02Decoder {
             val code = raw and 0x0F
             Calculation(activities.getOrNull(code) ?: "保留 / 未定义（$code）", "data=$raw，活动编码=$code", "$raw & 0x0F = $code，查状态表")
         }
-        unsignedShort("日活动量", offset + 3, 65000)
+        unsignedShort("日活动量", offset + 3, 65_534)
     }
 }

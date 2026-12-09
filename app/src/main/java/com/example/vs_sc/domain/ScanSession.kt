@@ -46,9 +46,10 @@ data class TargetSession(
     val fresh: Boolean = false,
     val selectedAtElapsedMillis: Long = 0,
     val liveTelemetry: CapturedPacket? = null,
+    val latestLiveBroadcast: CapturedPacket? = null,
 ) {
-    val latest: CapturedPacket? get() = history.firstOrNull()
-    val live: CapturedPacket? get() = if (fresh) latest else null
+    val latest: CapturedPacket? get() = latestLiveBroadcast ?: history.firstOrNull()
+    val live: CapturedPacket? get() = latest.takeIf { fresh }
     val inspected: CapturedPacket? get() = viewingPacket ?: latest
 }
 
@@ -65,7 +66,7 @@ data class AnalyzerState(
     val historyLimit: Int = 200,
 )
 
-internal class ScanSession {
+internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true) {
     private val devices = mutableMapOf<String, DiscoveredDevice>()
     private var discoveriesChanged = false
     private var discoveryStartedAt = 0L
@@ -85,22 +86,32 @@ internal class ScanSession {
     }
 
     fun receive(packet: Advertisement, nowElapsed: Long = packet.receivedAtElapsedMillis): CapturedPacket? {
+        if (!state.scanning) return null
+        return process(packet, nowElapsed).second
+    }
+
+    fun process(packet: Advertisement, nowElapsed: Long): Pair<ProtocolResult?, CapturedPacket?> {
         val seen = packet.receivedAtElapsedMillis
-        if (!state.scanning || nowElapsed - seen >= BROADCAST_TIMEOUT_MS) return null
         val previous = devices[packet.address]
-        if (previous != null && seen < previous.lastSeenElapsedMillis) return null
         val target = state.target
-        if (target != null && packet.address == target.device.address) {
-            if (seen < target.selectedAtElapsedMillis) return null
-            return capture(packet, target, nowElapsed).also { publishDiscoveryIfVisible(nowElapsed) }
+        val ad = AdStructureParser.parse(packet.raw)
+        if (target != null && packet.address == target.device.address && seen >= target.selectedAtElapsedMillis) {
+            val captured = capture(packet, target, nowElapsed, ProtocolDecoder.decode(target.device.type, ad))
+            if (publishDiscoveryOnPacket) publishDiscoveryIfVisible(nowElapsed)
+            return captured.result to captured
         }
 
-        val ad = AdStructureParser.parse(packet.raw)
-        val type = ad.localName ?: previous?.type ?: return null
+        val type = ad.localName ?: previous?.type
+        val result = when {
+            type == "SC02" || type == "SM02" -> ProtocolDecoder.decode(type, ad)
+            ad.errors.isNotEmpty() -> ProtocolResult(ad, emptyList(), null, PacketStatus.ERROR, errors = ad.errors)
+            else -> null
+        }
+        if (previous != null && seen < previous.lastSeenElapsedMillis) return result to null
         if (type != "SC02" && type != "SM02") {
-            if (devices.remove(packet.address) != null) discoveriesChanged = true
-            publishDiscoveryIfVisible(nowElapsed)
-            return null
+            if (type != null && devices.remove(packet.address) != null) discoveriesChanged = true
+            if (publishDiscoveryOnPacket) publishDiscoveryIfVisible(nowElapsed)
+            return result to null
         }
         val manufacturers = ad.manufacturers()
         val vs = manufacturers.filter { it.isVs }.singleOrNull()
@@ -120,8 +131,8 @@ internal class ScanSession {
             (previous?.receivedCount ?: 0) + 1, manufacturer, protocol, seen, alarmProtocol,
         )
         discoveriesChanged = true
-        publishDiscoveryIfVisible(nowElapsed)
-        return null
+        if (publishDiscoveryOnPacket) publishDiscoveryIfVisible(nowElapsed)
+        return result to null
     }
 
     fun select(address: String, nowElapsed: Long) {
@@ -172,7 +183,7 @@ internal class ScanSession {
     fun tick(nowElapsed: Long) {
         publishDiscoveryIfVisible(nowElapsed)
         val target = state.target ?: return
-        val lastSeen = target.latest?.advertisement?.receivedAtElapsedMillis ?: return
+        val lastSeen = target.latestLiveBroadcast?.advertisement?.receivedAtElapsedMillis ?: return
         val fresh = target.fresh && nowElapsed - lastSeen < BROADCAST_TIMEOUT_MS
         val telemetry = target.liveTelemetry?.takeIf { nowElapsed - it.advertisement.receivedAtElapsedMillis < BROADCAST_TIMEOUT_MS }
         if (fresh != target.fresh || telemetry != target.liveTelemetry) {
@@ -196,13 +207,21 @@ internal class ScanSession {
         discoveriesChanged = false
     }
 
-    private fun capture(packet: Advertisement, target: TargetSession, nowElapsed: Long): CapturedPacket {
-        val result = ProtocolDecoder.decode(target.device.type, AdStructureParser.parse(packet.raw))
+    private fun capture(packet: Advertisement, target: TargetSession, nowElapsed: Long, result: ProtocolResult): CapturedPacket {
         val captured = CapturedPacket(++nextPacketId, packet, target.device.type, result)
-        val telemetry = if (result.isTelemetry) captured else
+        val seen = packet.receivedAtElapsedMillis
+        val updateLive = state.scanning && nowElapsed - seen < BROADCAST_TIMEOUT_MS &&
+            (target.latestLiveBroadcast?.advertisement?.let { previous ->
+                val currentNanos = packet.scanTimestampNanos.takeIf { it in 1..packet.callbackElapsedNanos }
+                    ?: packet.callbackElapsedNanos
+                val previousNanos = previous.scanTimestampNanos.takeIf { it in 1..previous.callbackElapsedNanos }
+                    ?: previous.callbackElapsedNanos
+                currentNanos >= previousNanos
+            } ?: (seen >= target.device.lastSeenElapsedMillis))
+        val telemetry = if (updateLive && result.isTelemetry) captured else
             target.liveTelemetry?.takeIf { nowElapsed - it.advertisement.receivedAtElapsedMillis < BROADCAST_TIMEOUT_MS }
         val identifiedTelemetry = result.isTelemetry && result.protocol != null
-        val updatedDevice = target.device.copy(
+        val updatedDevice = if (!updateLive) target.device else target.device.copy(
             rssi = packet.rssi,
             lastSeenMillis = packet.receivedAtMillis,
             lastSeenElapsedMillis = packet.receivedAtElapsedMillis,
@@ -220,8 +239,11 @@ internal class ScanSession {
             success = target.success + if (result.status == PacketStatus.SUCCESS) 1 else 0,
             failed = target.failed + if (result.status == PacketStatus.ERROR || result.status == PacketStatus.PARTIAL) 1 else 0,
             unsupported = target.unsupported + if (result.status == PacketStatus.UNSUPPORTED) 1 else 0,
-            fresh = true,
+            fresh = updateLive || (target.fresh && target.latestLiveBroadcast?.let {
+                nowElapsed - it.advertisement.receivedAtElapsedMillis < BROADCAST_TIMEOUT_MS
+            } == true),
             liveTelemetry = telemetry,
+            latestLiveBroadcast = if (updateLive) captured else target.latestLiveBroadcast,
         )
         state = state.copy(target = updated)
         return captured

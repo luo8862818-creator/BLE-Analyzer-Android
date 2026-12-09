@@ -58,6 +58,8 @@ fun AnalyzerApp(
     startScan: () -> Unit,
     export: (ExportFormat) -> Unit,
     connectMqtt: (String, String, String) -> Unit,
+    exportRecording: (String) -> Unit,
+    exportDiagnostics: (String) -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -153,7 +155,9 @@ fun AnalyzerApp(
                 }
                 Screen.DEBUG -> state.target?.let { target ->
                     key(target.device.address) {
-                        ProtocolDebugScreen(target, state.historyLimit, model::inspect, model::setHistoryLimit, export)
+                        ProtocolDebugScreen(target, state.historyLimit, model::inspect, model::setHistoryLimit, export) {
+                            PerformancePanel(model, exportRecording, exportDiagnostics)
+                        }
                     }
                 }
                 Screen.MQTT -> {

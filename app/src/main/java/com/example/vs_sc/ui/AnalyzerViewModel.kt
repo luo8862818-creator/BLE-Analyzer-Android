@@ -8,6 +8,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.vs_sc.data.ble.BleScanner
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
+import com.example.vs_sc.data.history.RawRecorder
+import com.example.vs_sc.data.history.RawRecordingStore
+import com.example.vs_sc.data.history.SavedRecording
 import com.example.vs_sc.data.mqtt.MqttBroker
 import com.example.vs_sc.data.mqtt.MqttClientManager
 import com.example.vs_sc.data.mqtt.MqttForwarder
@@ -15,9 +18,13 @@ import com.example.vs_sc.data.settings.AnalyzerSettings
 import com.example.vs_sc.data.settings.AnalyzerSettingsStore
 import com.example.vs_sc.data.settings.DeviceFilters
 import com.example.vs_sc.domain.CapturedPacket
+import com.example.vs_sc.domain.PacketMetrics
+import com.example.vs_sc.domain.PacketPipeline
+import com.example.vs_sc.domain.ScanDiagnostics
 import com.example.vs_sc.domain.ScanRecovery
 import com.example.vs_sc.domain.ScanSession
 import com.example.vs_sc.domain.Screen
+import com.google.gson.GsonBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -30,13 +37,15 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 
 class AnalyzerViewModel(application: Application) : AndroidViewModel(application) {
     private class MqttRequest(val broker: MqttBroker, val username: String, val password: String)
 
     private val scanner = BleScanner(application)
-    private val session = ScanSession()
+    private val session = ScanSession(publishDiscoveryOnPacket = false)
     private val settingsStore = AnalyzerSettingsStore.get(application)
     private val savedSettings = MutableStateFlow<AnalyzerSettings?>(null)
     internal val settings = savedSettings.asStateFlow()
@@ -49,12 +58,26 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     internal val mqttForwarding = forwarder.state
     internal val mqttPublishTopic = forwarder.topic
     private var pendingMqtt: MqttRequest? = null
-    private val updates = Channel<ScanSession.() -> Unit>(Channel.UNLIMITED)
+    private val metrics = PacketMetrics()
+    private val pipeline = PacketPipeline(SystemClock::elapsedRealtimeNanos, metrics)
+    private val recorder = RawRecorder(
+        RawRecordingStore(File(application.noBackupFilesDir, "ble-recordings")),
+        elapsedMillis = SystemClock::elapsedRealtime,
+    )
+    internal val recordingStatus = recorder.status
+    internal val savedRecordings = recorder.recordings
     private val mutableState = MutableStateFlow(session.state)
     val state = mutableState.asStateFlow()
     private val messages = Channel<String>(Channel.BUFFERED)
     val notifications = messages.receiveAsFlow()
     private var exportSnapshot: List<CapturedPacket>? = null
+    private var recordingExport: SavedRecording? = null
+    private var diagnosticsExport: AnalyzerDiagnostics? = null
+    private var forwardingApproval: String? = null
+    private var diagnosticsVisible = false
+    private var metricsRevision = 0L
+    private val performance = MutableStateFlow<AnalyzerDiagnostics?>(null)
+    internal val diagnostics = performance.asStateFlow()
 
     val permission get() = scanner.requiredPermission
     val hasPermission get() = scanner.hasPermission
@@ -63,6 +86,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     private var scanRequested = false
     private var retryAt: Long? = null
     private val scanRecovery = ScanRecovery()
+    private val scanDiagnostics = ScanDiagnostics(System::currentTimeMillis) { recorder.scan(it.fields()) }
 
     init {
         viewModelScope.launch {
@@ -95,30 +119,57 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch(Dispatchers.Default) {
-            for (update in updates) {
-                session.update()
-                mutableState.value = session.state
+            pipeline.run { packet, now ->
+                session.process(packet, now / 1_000_000).first
             }
         }
         viewModelScope.launch {
             while (isActive) {
-                delay(750)
+                delay(500)
                 val now = SystemClock.elapsedRealtime()
-                update { tick(now) }
+                pipeline.tick {
+                    session.tick(SystemClock.elapsedRealtime())
+                    mutableState.value = session.state
+                }
                 maintainScan(now)
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                val recording = recorder.snapshot()
+                if (diagnosticsVisible) {
+                    val revision = metricsRevision
+                    val scan = scanDiagnostics.snapshot(SystemClock.elapsedRealtime())
+                    val connection = mqttConnection.value.status.label
+                    val mqttStats = forwarder.sessionStats()
+                    val (queueSnapshot, packetSnapshot) = withContext(Dispatchers.Default) {
+                        pipeline.queueStats() to metrics.snapshot(SystemClock.elapsedRealtimeNanos())
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (revision == metricsRevision) {
+                        performance.value = AnalyzerDiagnostics(
+                            System.currentTimeMillis(), now, packetSnapshot, queueSnapshot, recording,
+                            connection, mqttStats, scan,
+                        )
+                    }
+                }
+                delay(500)
             }
         }
     }
 
     fun onForeground() {
         foreground = true
+        scanDiagnostics.foreground = true
         if (scanRequested) startScan()
     }
 
     fun onBackground() {
         foreground = false
+        scanDiagnostics.foreground = false
         forwarder.stop()
         scanner.stop()
+        scanDiagnostics.stopped(SystemClock.elapsedRealtime(), "后台停止扫描")
         update { setScanning(false) }
     }
 
@@ -126,23 +177,31 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         scanRequested = true
         val now = SystemClock.elapsedRealtime()
         if (!foreground || scanner.isScanning || retryAt?.let { now < it } == true) return
+        if (retryAt != null) scanDiagnostics.restart(now, "扫描失败后重试")
         retryAt = null
         val error = scanner.start(
             onPacket = { packet ->
+                metrics.receive(packet)
+                scanDiagnostics.packet(packet.callbackElapsedNanos / 1_000_000)
+                pipeline.offer(packet, recorder.receive(packet))
                 forwarder.offer(packet)
-                update { receive(packet, SystemClock.elapsedRealtime()) }
             },
             onFailure = { reason, retryable ->
+                scanDiagnostics.failed(SystemClock.elapsedRealtime(), reason)
                 scanRequested = retryable
                 if (retryable) retryAt = SystemClock.elapsedRealtime() + 30_000L
                 forwarder.stop()
                 update { setScanning(false, if (retryable) "$reason。30 秒后自动重试" else reason) }
             },
         )
-        if (error != null) scanRequested = false
+        if (error != null) {
+            scanRequested = false
+            scanDiagnostics.failed(SystemClock.elapsedRealtime(), error)
+        }
         update { setScanning(error == null, error) }
         if (error == null) {
             scanRecovery.started(now)
+            scanDiagnostics.started(SystemClock.elapsedRealtime())
             resumeForwarding()
         }
     }
@@ -153,9 +212,14 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         retryScan()
     }
 
-    fun retryScan() {
+    fun retryScan() = restartScan("手动重扫")
+
+    private fun restartScan(reason: String) {
+        val now = SystemClock.elapsedRealtime()
+        scanDiagnostics.restart(now, reason)
         forwarder.stop()
         scanner.stop()
+        scanDiagnostics.stopped(now, reason)
         startScan()
     }
 
@@ -168,13 +232,14 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         val snapshot = state.value
         val target = snapshot.target?.takeUnless { snapshot.screen == Screen.DEVICES }
         val lastSeen = if (target != null) {
-            target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis
+            maxOf(metrics.lastSeenMillis(target.device.address) ?: 0,
+                target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis)
         } else {
             (snapshot.devices.asSequence() + snapshot.previousDevices.asSequence())
                 .filter { it.type == "SC02" }
                 .maxOfOrNull { it.lastSeenElapsedMillis } ?: 0L
         }
-        if (scanRecovery.shouldRestart(now, lastSeen)) retryScan()
+        scanRecovery.restartReason(now, lastSeen)?.let(::restartScan)
     }
 
     fun stopScan() {
@@ -182,6 +247,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         retryAt = null
         forwarder.stop()
         scanner.stop()
+        scanDiagnostics.stopped(SystemClock.elapsedRealtime(), "手动停止")
         update { setScanning(false) }
     }
 
@@ -189,11 +255,14 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         scanRequested = false
         retryAt = null
         forwarder.stop()
+        scanner.stop()
+        scanDiagnostics.stopped(SystemClock.elapsedRealtime(), "扫描权限未授予")
         update { setScanning(false, "扫描权限未授予。可重试，或在应用设置中授权") }
     }
 
     fun select(address: String) {
         val selectedAt = SystemClock.elapsedRealtime()
+        forwardingApproval = null
         forwarder.stop()
         update {
             val previous = state.target
@@ -206,7 +275,10 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun goTo(screen: Screen) {
-        if (screen == Screen.DEVICES) forwarder.stop()
+        if (screen == Screen.DEVICES) {
+            forwardingApproval = null
+            forwarder.stop()
+        }
         update {
             val hadTarget = state.target != null
             goTo(screen)
@@ -244,13 +316,15 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setMqttForwarding(enabled: Boolean) {
+        forwardingApproval = mqttForwarding.value.address.takeIf { enabled }
         changeSettings { it.copy(autoForward = enabled) }
         if (enabled) resumeForwarding() else forwarder.stop()
     }
 
     private fun resumeForwarding() {
-        if (savedSettings.value?.autoForward == true && foreground && scanner.isScanning) {
-            forwarder.setEnabled(true, mqttForwarding.value.address)
+        val approved = forwardingApproval
+        if (approved != null && foreground && scanner.isScanning) {
+            forwarder.setEnabled(true, approved)
         }
     }
 
@@ -307,14 +381,96 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    internal fun startRecording() {
+        if (!recorder.start()) return
+        resetMetrics()
+        val scanning = scanDiagnostics.snapshot(SystemClock.elapsedRealtime())
+        recorder.scan(mapOf("event" to "RECORDING_START", "foreground" to scanning.foreground,
+            "running" to scanning.running, "segment" to scanning.segments))
+    }
+
+    internal fun stopRecording() = recorder.stop()
+
+    internal fun showDiagnostics(visible: Boolean) {
+        diagnosticsVisible = visible
+    }
+
+    internal fun resetMetrics() {
+        metricsRevision++
+        metrics.reset(SystemClock.elapsedRealtimeNanos())
+        pipeline.resetStats()
+        performance.value = null
+    }
+
+    internal fun prepareDiagnosticsExport(): String? {
+        val snapshot = performance.value ?: return null
+        diagnosticsExport = snapshot
+        return "ble-diagnostics-${snapshot.capturedAtMillis}.json"
+    }
+
+    internal fun finishDiagnosticsExport(uri: Uri?) {
+        val snapshot = diagnosticsExport
+        diagnosticsExport = null
+        if (uri == null || snapshot == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val output = getApplication<Application>().contentResolver.openOutputStream(uri, "wt")
+                    ?: throw IOException("无法打开目标文件")
+                output.bufferedWriter(Charsets.UTF_8).use {
+                    GsonBuilder().setPrettyPrinting().serializeNulls().create().toJson(snapshot, it)
+                }
+                messages.send("已导出性能诊断")
+            } catch (error: IOException) {
+                messages.send("诊断导出失败：${error.localizedMessage ?: "无法写入文件"}")
+            } catch (_: SecurityException) {
+                messages.send("诊断导出失败：系统拒绝访问目标文件")
+            }
+        }
+    }
+
+    internal fun prepareRecordingExport(recording: SavedRecording): String {
+        recordingExport = recording
+        return "ble-${recording.id}.jsonl"
+    }
+
+    internal fun deleteRecording(recording: SavedRecording) {
+        viewModelScope.launch {
+            messages.send(if (recorder.delete(recording)) "已删除本地录制" else "无法删除本地录制")
+        }
+    }
+
+    internal fun finishRecordingExport(uri: Uri?) {
+        val recording = recordingExport
+        recordingExport = null
+        if (uri == null || recording == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val output = getApplication<Application>().contentResolver.openOutputStream(uri, "wt")
+                    ?: throw IOException("无法打开目标文件")
+                output.bufferedWriter(Charsets.UTF_8).use { recorder.export(recording, it) }
+                messages.send("已导出原始广播录制")
+            } catch (error: IOException) {
+                messages.send("录制导出失败：${error.localizedMessage ?: "无法写入文件"}")
+            } catch (_: SecurityException) {
+                messages.send("录制导出失败：系统拒绝访问目标文件")
+            }
+        }
+    }
+
     private fun update(action: ScanSession.() -> Unit) {
-        updates.trySend(action)
+        viewModelScope.launch {
+            pipeline.control {
+                action(session)
+                mutableState.value = session.state
+            }
+        }
     }
 
     override fun onCleared() {
         forwarder.stop()
         scanner.stop()
         mqtt.close()
-        updates.close()
+        pipeline.close()
+        recorder.close()
     }
 }

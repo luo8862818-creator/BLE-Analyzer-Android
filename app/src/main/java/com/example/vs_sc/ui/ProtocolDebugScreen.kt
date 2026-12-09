@@ -53,6 +53,7 @@ internal fun ProtocolDebugScreen(
     inspect: (Long?) -> Unit,
     setLimit: (Int) -> Unit,
     onExport: (ExportFormat) -> Unit,
+    diagnostics: (@Composable () -> Unit)? = null,
 ) {
     val packet = target.inspected
     var tab by rememberSaveable { mutableStateOf(0) }
@@ -74,6 +75,7 @@ internal fun ProtocolDebugScreen(
                 contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(if (tab == 0) 0.dp else 9.dp),
             ) {
+                if (diagnostics != null) item(key = "performance") { diagnostics() }
                 if (tab == 2) {
                     item {
                         Panel {
