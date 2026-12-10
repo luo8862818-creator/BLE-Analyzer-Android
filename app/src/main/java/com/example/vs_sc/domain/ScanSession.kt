@@ -177,6 +177,7 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
             publishDevices()
         } else if (screen == Screen.MQTT || state.target != null) {
             state = state.copy(screen = screen)
+            if (screen == Screen.MQTT) publishDevices()
         }
     }
 
@@ -201,7 +202,7 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
     }
 
     fun tick(nowElapsed: Long) {
-        publishDiscoveryIfVisible(nowElapsed)
+        if (publishDiscoveryOnPacket || nowElapsed - lastDiscoveryCheck >= 500) publishDiscoveryIfVisible(nowElapsed)
         val target = state.target ?: return
         val lastSeen = target.latestLiveBroadcast?.advertisement?.receivedAtElapsedMillis ?: return
         val fresh = target.fresh && nowElapsed - lastSeen < BROADCAST_TIMEOUT_MS
@@ -212,7 +213,7 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
     }
 
     private fun publishDiscoveryIfVisible(nowElapsed: Long) {
-        if (state.screen == Screen.DEVICES) publishDevices(nowElapsed)
+        if (state.screen == Screen.DEVICES || state.screen == Screen.MQTT) publishDevices(nowElapsed)
     }
 
     private fun publishDevices(nowElapsed: Long = lastDiscoveryCheck) {

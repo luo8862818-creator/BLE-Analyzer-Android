@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 internal enum class Mark {
     Bluetooth, Clock, Back, Chevron, More, Settings, Stop, Refresh,
     Chart, Info, Layers, Code, File, Copy, Thermometer, Drop, Battery, Run, Pulse, Gauge, Cloud,
+    Tag, Person, Heart, Lungs,
 }
 
 @Composable
@@ -103,6 +104,37 @@ internal fun Glyph(
                 }
                 Mark.Pulse -> path(2f, 12f, 6f, 12f, 8f, 7f, 11f, 18f, 14f, 4f, 17f, 15f, 19f, 12f, 22f, 12f)
                 Mark.Gauge -> { circle(12f, 12f, 9f); path(12f, 12f, 16f, 8f); circle(12f, 12f, 1.7f, true) }
+                Mark.Tag -> {
+                    path(3f, 12f, 12f, 3f, 21f, 3f, 21f, 12f, 12f, 21f, 3f, 12f)
+                    circle(16.5f, 7.5f, 1.3f, true)
+                }
+                Mark.Person -> {
+                    circle(12f, 7f, 4f)
+                    drawArc(tint, 180f, 180f, false, Offset(5f, 13f), Size(14f, 13f), style = stroke)
+                    path(5f, 19.5f, 5f, 21f, 19f, 21f, 19f, 19.5f)
+                }
+                Mark.Heart -> {
+                    val heart = Path().apply {
+                        moveTo(12f, 21f)
+                        cubicTo(9f, 18f, 2f, 13f, 2f, 8.5f)
+                        cubicTo(2f, 3f, 9f, 1f, 12f, 6f)
+                        cubicTo(15f, 1f, 22f, 3f, 22f, 8.5f)
+                        cubicTo(22f, 13f, 15f, 18f, 12f, 21f)
+                    }
+                    drawPath(heart, tint, style = stroke)
+                }
+                Mark.Lungs -> {
+                    path(12f, 3f, 12f, 10f, 8f, 14f)
+                    path(12f, 10f, 16f, 14f)
+                    val lung = Path().apply {
+                        moveTo(9f, 9f)
+                        cubicTo(6f, 6f, 2f, 14f, 2f, 19f)
+                        cubicTo(2f, 22f, 9f, 21f, 9f, 18f)
+                        lineTo(9f, 15f)
+                    }
+                    drawPath(lung, tint, style = stroke)
+                    scale(-1f, 1f, pivot = Offset(12f, 12f)) { drawPath(lung, tint, style = stroke) }
+                }
                 Mark.Cloud -> {
                     val cloud = Path().apply {
                         moveTo(8f, 19f)

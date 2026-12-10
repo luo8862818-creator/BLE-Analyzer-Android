@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,12 +51,16 @@ internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
     var tab by rememberSaveable { mutableStateOf(0) }
     val packet = target.live
     val isSm02 = target.device.type == "SM02"
-    val telemetry = target.liveTelemetry ?: packet?.takeIf { !isSm02 && it.result.isTelemetry }
-    val fields = telemetry?.result?.fields.orEmpty().associateBy { it.name }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize()) {
         TargetHeader(target, showStatus = true, compact = false)
         AnalyzerTabs(liveTabs, tab) { tab = it }
+        if (tab == 0 && isSm02) {
+            Sm02LiveDashboard(target, scanning)
+            return@Column
+        }
+        val telemetry = target.liveTelemetry ?: packet?.takeIf { !isSm02 && it.result.isTelemetry }
+        val fields = remember(telemetry) { telemetry?.result?.fields.orEmpty().associateBy { it.name } }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
@@ -87,66 +92,45 @@ internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
                         )
                     }
                 }
-                if (isSm02) {
-                    if ((telemetry == null && scanning) || (packet != null && telemetry?.id != packet.id)) item {
-                        Panel {
-                            if (scanning && telemetry == null) Text("等待 SM02 传感广播")
-                            packet?.result?.errors?.firstOrNull()?.let { Text(it, color = colors.error) }
-                            if (telemetry != null) {
-                                Text("最近传感数据 · ${displayTime(telemetry.advertisement.receivedAtMillis, true)}",
-                                    style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
+                if (!target.fresh && target.latest != null) {
+                    item { Text("暂时未收到广播", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                }
+                if (packet != null) {
+                    val result = packet.result
+                    val alarm = result.format == BroadcastFormat.ALARM
+                    val notice = when {
+                        alarm -> BroadcastFormat.ALARM.label
+                        result.format == BroadcastFormat.ALARM_BEACON -> BroadcastFormat.ALARM_BEACON.label
+                        result.status == PacketStatus.NO_DATA -> "当前广播仅含发现信息"
+                        else -> null
                     }
-                    if (telemetry != null) {
-                        item { Sm02Group("设备状态", fields, listOf("电量", "产品类型", "在离位状态", "电压", "模式相关字段")) }
-                        item { Sm02Group("BCG 指标", fields, listOf("BCG 信号质量", "心率", "呼吸率")) }
+                    if (notice != null || result.errors.isNotEmpty() || telemetry?.id != packet.id) {
                         item {
-                            Sm02Group("HRV / 血压", fields,
-                                listOf("HRV SDNN", "收缩压", "舒张压", "HRV 数据质量"))
-                        }
-                    }
-                } else {
-                    if (!target.fresh && target.latest != null) {
-                        item { Text("暂时未收到广播", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
-                    }
-                    if (packet != null) {
-                        val result = packet.result
-                        val alarm = result.format == BroadcastFormat.ALARM
-                        val notice = when {
-                            alarm -> BroadcastFormat.ALARM.label
-                            result.format == BroadcastFormat.ALARM_BEACON -> BroadcastFormat.ALARM_BEACON.label
-                            result.status == PacketStatus.NO_DATA -> "当前广播仅含发现信息"
-                            else -> null
-                        }
-                        if (notice != null || result.errors.isNotEmpty() || telemetry?.id != packet.id) {
-                            item {
-                                Panel {
-                                    notice?.let { Text(it, fontWeight = FontWeight.SemiBold) }
-                                    result.errors.firstOrNull()?.let { Text(it, color = colors.error) }
-                                    if (alarm) {
-                                        result.fields.filter { it.name in alarmMetrics || it.name in metricIcons }.forEach {
-                                            DeviceDetail(it.name, it.value ?: it.status.label)
-                                        }
+                            Panel {
+                                notice?.let { Text(it, fontWeight = FontWeight.SemiBold) }
+                                result.errors.firstOrNull()?.let { Text(it, color = colors.error) }
+                                if (alarm) {
+                                    result.fields.filter { it.name in alarmMetrics || it.name in metricIcons }.forEach {
+                                        DeviceDetail(it.name, it.value ?: it.status.label)
                                     }
-                                    if (telemetry?.id != packet.id) {
-                                        Text(
-                                            telemetry?.let { "最近传感数据 · ${displayTime(it.advertisement.receivedAtMillis, true)}" }
-                                                ?: "等待传感数据广播",
-                                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                                        )
-                                    }
+                                }
+                                if (telemetry?.id != packet.id) {
+                                    Text(
+                                        telemetry?.let { "最近传感数据 · ${displayTime(it.advertisement.receivedAtMillis, true)}" }
+                                            ?: "等待传感数据广播",
+                                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                                    )
                                 }
                             }
                         }
                     }
-                    val protocol = telemetry?.result?.protocol ?: target.device.protocol
-                    val names = if (protocol == 3) metricIcons.keys.toList() else metricIcons.keys.take(9)
-                    items(names.chunked(2)) { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { name -> MetricCard(name, fields[name], Modifier.weight(1f)) }
-                            if (row.size == 1) Spacer(Modifier.weight(1f))
-                        }
+                }
+                val protocol = telemetry?.result?.protocol ?: target.device.protocol
+                val names = if (protocol == 3) metricIcons.keys.toList() else metricIcons.keys.take(9)
+                items(names.chunked(2)) { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { name -> MetricCard(name, fields[name], Modifier.weight(1f)) }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             } else {
@@ -167,16 +151,20 @@ internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
                         }
                     }
                 }
-                if (isSm02 && telemetry != null) item { Sm02Group("广播设备信息", fields, sm02DeviceFields) }
+                if (isSm02 && telemetry != null) item {
+                    Sm02Group("广播设备信息", fields, sm02DeviceFields,
+                        time = telemetry.advertisement.receivedAtMillis.takeIf { telemetry.id != packet?.id })
+                }
             }
         }
     }
 }
 
 @Composable
-private fun Sm02Group(title: String, fields: Map<String, FieldTrace>, names: List<String>) {
+private fun Sm02Group(title: String, fields: Map<String, FieldTrace>, names: List<String>, time: Long?) {
     Panel {
         Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        time?.let { Text("最近有效广播 · ${displayTime(it, true)}", style = MaterialTheme.typography.bodySmall) }
         names.mapNotNull(fields::get).forEach { field ->
             val assessment = field.assessment
             val value = when {

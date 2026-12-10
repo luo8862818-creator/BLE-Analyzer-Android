@@ -36,6 +36,7 @@ internal data class MqttConnection(
     val error: String? = null,
     val connectedAt: Long? = null,
     val disconnectedAt: Long? = null,
+    val connectedAtElapsedNanos: Long? = null,
 ) {
     val connected get() = status == MqttStatus.CONNECTED
     val active get() = connected || status == MqttStatus.CONNECTING || status == MqttStatus.RECONNECTING
@@ -43,7 +44,11 @@ internal data class MqttConnection(
 
 // State changes and public calls run on the owner's dispatcher (Main in the app).
 // Paho handles socket I/O on its own threads. Connection callbacks return to the owner.
-internal class MqttClientManager(private val scope: CoroutineScope, savedBroker: MqttBroker?) {
+internal class MqttClientManager(
+    private val scope: CoroutineScope,
+    savedBroker: MqttBroker?,
+    private val elapsedNanos: (() -> Long)? = null,
+) {
     private val connection = MutableStateFlow(MqttConnection(savedBroker))
     val state = connection.asStateFlow()
 
@@ -151,6 +156,7 @@ internal class MqttClientManager(private val scope: CoroutineScope, savedBroker:
                             retryDelay = FIRST_RETRY_MS
                             connection.value = state.value.copy(
                                 status = MqttStatus.CONNECTED, error = null, connectedAt = System.currentTimeMillis(),
+                                connectedAtElapsedNanos = elapsedNanos?.invoke(),
                             )
                         }
                     }

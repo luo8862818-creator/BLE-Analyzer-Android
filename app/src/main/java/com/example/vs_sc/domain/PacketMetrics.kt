@@ -16,11 +16,22 @@ internal data class Distribution(
     val minMs: Double,
 )
 
+internal fun latencyDistribution(values: List<Long>): Distribution? {
+    if (values.isEmpty()) return null
+    val ordered = values.sorted()
+    fun percentile(fraction: Double) = ordered[ceil(ordered.size * fraction).toInt() - 1] / MILLIS
+    return Distribution(
+        ordered.size.toLong(), ordered.size, ordered.average() / MILLIS, percentile(0.50), percentile(0.95),
+        ordered.last() / MILLIS, ordered.first() / MILLIS,
+    )
+}
+
 internal data class LatencyWindow(
     val callback: Distribution?,
     val queue: Distribution?,
     val parse: Distribution?,
     val total: Distribution?,
+    val ui: Distribution? = null,
 )
 
 internal data class PacketMetricsSnapshot(
@@ -84,6 +95,7 @@ internal class PacketMetrics(private val sampleLimit: Int = 8_192) {
     private val parse = Samples(sampleLimit)
     private val total = Samples(sampleLimit)
     private val interval = Samples(sampleLimit)
+    private val ui = Samples(sampleLimit)
     private val lastByAddress = LinkedHashMap<String, Long>(128, 0.75f, true)
     private val statuses = mutableMapOf<String, Long>()
     // 100 ms buckets keep rate counts exact per bucket even after latency samples roll over.
@@ -157,7 +169,11 @@ internal class PacketMetrics(private val sampleLimit: Int = 8_192) {
         rateTimes.fill(-1)
         rateCounts.fill(0)
         lastByAddress.clear()
-        listOf(callback, queue, parse, total, interval).forEach { it.clear() }
+        listOf(callback, queue, parse, total, interval, ui).forEach { it.clear() }
+    }
+
+    fun publishedToUi(ad: Advertisement, now: Long) = synchronized(lock) {
+        if (ad.callbackElapsedNanos in since..now) ui.add(now, now - ad.callbackElapsedNanos)
     }
 
     fun lastSeenMillis(address: String): Long? = synchronized(lock) {
@@ -174,33 +190,25 @@ internal class PacketMetrics(private val sampleLimit: Int = 8_192) {
                 received, count(10), count(100) / 10.0, count(600) / 60.0, lastWall, lastRssi, null,
                 processed, statuses.toMap(), late, outOfOrder, invalid, slow,
                 EMPTY_WINDOW, EMPTY_WINDOW, EMPTY_WINDOW,
-            ) to listOf(callback.copy(), queue.copy(), parse.copy(), total.copy(), interval.copy())
+            ) to listOf(callback.copy(), queue.copy(), parse.copy(), total.copy(), interval.copy(), ui.copy())
         }
         fun summarize(index: Int, from: Long): Distribution? {
             val sample = samples[index]
             val values = sample.points.asSequence().filter { it.first > from }.map { it.second }.toList()
-            val distribution = distribution(values) ?: return null
+            val distribution = latencyDistribution(values) ?: return null
             return if (from != Long.MIN_VALUE) distribution else distribution.copy(
                 count = sample.count, averageMs = sample.sum / sample.count / MILLIS,
                 maxMs = sample.max / MILLIS, minMs = sample.min / MILLIS,
             )
         }
-        fun window(from: Long) = LatencyWindow(summarize(0, from), summarize(1, from), summarize(2, from), summarize(3, from))
+        fun window(from: Long) = LatencyWindow(
+            summarize(0, from), summarize(1, from), summarize(2, from), summarize(3, from), summarize(5, from),
+        )
         return counts.copy(
             intervals = summarize(4, now - 60 * SECOND),
             last10 = window(now - 10 * SECOND),
             last60 = window(now - 60 * SECOND),
             session = window(Long.MIN_VALUE),
-        )
-    }
-
-    private fun distribution(values: List<Long>): Distribution? {
-        if (values.isEmpty()) return null
-        val ordered = values.sorted()
-        fun percentile(fraction: Double) = ordered[ceil(ordered.size * fraction).toInt() - 1] / MILLIS
-        return Distribution(
-            ordered.size.toLong(), ordered.size, ordered.average() / MILLIS, percentile(0.50), percentile(0.95),
-            ordered.last() / MILLIS, ordered.first() / MILLIS,
         )
     }
 

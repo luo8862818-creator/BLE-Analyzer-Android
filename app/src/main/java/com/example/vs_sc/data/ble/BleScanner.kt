@@ -166,5 +166,5 @@ internal class BleScanner(private val context: Context) {
 internal fun BleScanScope.androidFilters(): List<ScanFilter> = buildList {
     deviceNames.forEach { name -> add(ScanFilter.Builder().setDeviceName(name).build()) }
     // The selected device may send telemetry or alarms without a local name in the packet.
-    targetAddress?.let { address -> add(ScanFilter.Builder().setDeviceAddress(address).build()) }
+    addressFilters.forEach { address -> add(ScanFilter.Builder().setDeviceAddress(address).build()) }
 }

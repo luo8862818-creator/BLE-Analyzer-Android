@@ -9,16 +9,24 @@ import java.util.Locale
 internal const val MQTT_USB_MAC = "4851FFFFFF01"
 
 internal object MqttPayload {
-    fun encode(ad: Advertisement, length: Int, deviceNameHex: String): String {
-        val device = JsonObject().apply {
-            addProperty("mac", ad.address.lowercase(Locale.ROOT))
-            addProperty("rssi", ad.rssi.toString())
-            addProperty("adv", ad.raw.compactHex(length))
-            addProperty("blename", deviceNameHex)
+    data class Broadcast(val ad: Advertisement, val raw: ByteArray, val length: Int, val nameHex: String)
+
+    fun encode(ad: Advertisement, length: Int, deviceNameHex: String): String =
+        encode(listOf(Broadcast(ad, ad.raw, length, deviceNameHex)))
+
+    fun encode(broadcasts: List<Broadcast>): String {
+        val devices = JsonArray(broadcasts.size)
+        for ((ad, raw, length, nameHex) in broadcasts) {
+            devices.add(JsonObject().apply {
+                addProperty("mac", ad.address.lowercase(Locale.ROOT))
+                addProperty("rssi", ad.rssi.toString())
+                addProperty("adv", raw.compactHex(length))
+                addProperty("blename", nameHex)
+            })
         }
         return JsonObject().apply {
             addProperty("usbmac", MQTT_USB_MAC)
-            add("device", JsonArray(1).apply { add(device) })
+            add("device", devices)
         }.toString()
     }
 

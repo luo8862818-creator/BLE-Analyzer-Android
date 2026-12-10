@@ -9,6 +9,7 @@ import com.example.vs_sc.data.mqtt.DEFAULT_MQTT_TOPIC
 import com.example.vs_sc.data.mqtt.MqttBroker
 import com.example.vs_sc.data.mqtt.MqttClientManager
 import com.example.vs_sc.data.mqtt.MqttForwarder
+import com.example.vs_sc.data.mqtt.MqttTargets
 import com.example.vs_sc.data.mqtt.MqttPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,10 +59,10 @@ class MqttBrokerInstrumentedTest {
             val adBytes = byteArrayOf(2, 1, 6, 5, 9, 0x53, 0x43, 0x30, 0x32, 4, 0xFF.toByte(), 0x56, 0x53, 0x02)
             fun packet(address: String) = Advertisement(address, -56, System.currentTimeMillis(), SystemClock.elapsedRealtime(), adBytes)
             for ((selected, other) in listOf(first to second, second to first)) {
-                forward.select(selected)
+                forward.select(MqttTargets(sc02 = selected))
                 withContext(Dispatchers.Main) { forward.offer(packet(other)) }
                 assertNull(withTimeoutOrNull(250) { messages.receive() })
-                forward.setEnabled(true, selected)
+                forward.setEnabled(true, MqttTargets(sc02 = selected))
                 withContext(Dispatchers.Main) {
                     forward.offer(packet(other))
                     forward.offer(packet(selected))
@@ -82,6 +83,26 @@ class MqttBrokerInstrumentedTest {
                 assertEquals(MqttPayload.deviceNameHex(selected), device.getString("blename"))
                 assertNull(withTimeoutOrNull(300) { messages.receive() })
             }
+            val sm02 = "C4:D1:04:00:00:7D"
+            val targets = MqttTargets(sc02 = first, sm02 = sm02)
+            val sm02Bytes = adBytes.copyOf().apply {
+                this[6] = 0x4D
+                this[13] = 0x01
+            }
+            forward.select(targets)
+            forward.setEnabled(true, targets)
+            withContext(Dispatchers.Main) {
+                forward.offer(packet(first))
+                forward.offer(Advertisement(sm02, -63, System.currentTimeMillis(), SystemClock.elapsedRealtime(), sm02Bytes))
+            }
+            val (topic, message) = withTimeout(5_000) { messages.receive() }
+            assertEquals(DEFAULT_MQTT_TOPIC, topic)
+            val devices = JSONObject(message.payload.toString(Charsets.UTF_8)).getJSONArray("device")
+            assertEquals(2, devices.length())
+            assertEquals(first.lowercase(Locale.ROOT), devices.getJSONObject(0).getString("mac"))
+            assertEquals(sm02.lowercase(Locale.ROOT), devices.getJSONObject(1).getString("mac"))
+            assertEquals(sm02Bytes.compactHex(), devices.getJSONObject(1).getString("adv"))
+            assertNull(withTimeoutOrNull(300) { messages.receive() })
         } finally {
             withContext(Dispatchers.Main) { mqtt.close() }
             owner.cancel()

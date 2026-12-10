@@ -19,6 +19,7 @@ import com.example.vs_sc.data.ble.hex
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
 import com.example.vs_sc.data.protocol.ProtocolDecoder
+import com.example.vs_sc.data.protocol.PacketStatus
 import com.example.vs_sc.domain.CapturedPacket
 import com.example.vs_sc.domain.DiscoveredDevice
 import com.example.vs_sc.domain.TargetSession
@@ -159,9 +160,9 @@ class AnalyzerInstrumentedTest {
         val list = compose.onNode(hasScrollAction())
         list.performScrollToNode(hasText("2380 mV"))
         compose.onNodeWithText("2380 mV").assertIsDisplayed()
-        list.performScrollToNode(hasText("报文值 72 bpm"))
-        compose.onNodeWithText("报文值 72 bpm").assertIsDisplayed()
-        compose.onAllNodesWithText("仓储模式，体征有效性待研发确认")[0].assertExists()
+        list.performScrollToNode(hasText("72 bpm"))
+        compose.onNodeWithText("72 bpm").assertIsDisplayed()
+        compose.onAllNodesWithText("仓储模式 · 体征待确认")[0].assertExists()
         compose.onNodeWithText("设备信息").performClick()
         list.performScrollToNode(hasText("C4:D1:06:FF:FF:15"))
         compose.onNodeWithText("C4:D1:06:FF:FF:15").assertIsDisplayed()
@@ -174,6 +175,30 @@ class AnalyzerInstrumentedTest {
         compose.onNodeWithText("2380 mV").assertDoesNotExist()
         compose.runOnIdle { current.value = current.value.copy(fresh = false, liveTelemetry = null) }
         compose.onNodeWithText("HRV 数据质量").assertDoesNotExist()
+    }
+
+    @Test
+    fun sm02ShowsCurrentInvalidFieldsAndClearsThePreviousReading() {
+        val current = mutableStateOf(sm02Target(mode = 0x36, quality = 34, heartRate = 255, pressure = 254))
+        val scanning = mutableStateOf(true)
+        show { LiveDataScreen(current.value, scanning.value) }
+        val list = compose.onNode(hasScrollAction())
+        compose.onNodeWithText("数据接收正常").assertIsDisplayed()
+        list.performScrollToNode(hasText("信号质量偏低（<35）"))
+        compose.onNodeWithText("信号质量偏低（<35）").assertIsDisplayed()
+        compose.onNodeWithText("72 bpm").assertDoesNotExist()
+        list.performScrollToNode(hasText("无血压功能"))
+        compose.onNodeWithText("无血压功能").assertIsDisplayed()
+        compose.runOnIdle {
+            val usable = sm02Target(mode = 0x36)
+            val newer = usable.latest!!.copy(id = 2, result = usable.latest!!.result.copy(status = PacketStatus.ERROR))
+            current.value = usable.copy(latestLiveBroadcast = newer)
+        }
+        list.performScrollToNode(hasText("暂无有效传感数据"))
+        compose.onNodeWithText("暂无有效传感数据").assertIsDisplayed()
+        compose.onNodeWithText("72 bpm").assertDoesNotExist()
+        compose.runOnIdle { scanning.value = false }
+        compose.onNodeWithText("监听已停止").assertIsDisplayed()
     }
 
     @Test
@@ -212,9 +237,14 @@ class AnalyzerInstrumentedTest {
         assertEquals("仓储模式，体征有效性待研发确认", heartRate.getString("assessment"))
     }
 
-    private fun sm02Target(mode: Int = 0x35): TargetSession {
+    private fun sm02Target(mode: Int = 0x35, quality: Int = 33, heartRate: Int = 72, pressure: Int = 106): TargetSession {
         val raw = "02 01 06 05 09 53 4D 30 32 15 FF 56 53 01 03 19 06 FF FF 15 14 35 64 43 21 48 0E 3F 6A 44 26"
-            .split(" ").map { it.toInt(16).toByte() }.toByteArray().apply { this[21] = mode.toByte() }
+            .split(" ").map { it.toInt(16).toByte() }.toByteArray().apply {
+                this[21] = mode.toByte()
+                this[24] = quality.toByte()
+                this[25] = heartRate.toByte()
+                this[28] = pressure.toByte()
+            }
         val sm02 = Advertisement(ad.address, ad.rssi, ad.receivedAtMillis, ad.receivedAtElapsedMillis, raw)
         val result = ProtocolDecoder.decode("SM02", AdStructureParser.parse(raw))
         val packet = CapturedPacket(1, sm02, "SM02", result)

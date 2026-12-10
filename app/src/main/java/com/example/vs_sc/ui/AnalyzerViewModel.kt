@@ -15,6 +15,7 @@ import com.example.vs_sc.data.history.SavedRecording
 import com.example.vs_sc.data.mqtt.MqttBroker
 import com.example.vs_sc.data.mqtt.MqttClientManager
 import com.example.vs_sc.data.mqtt.MqttForwarder
+import com.example.vs_sc.data.mqtt.MqttTargets
 import com.example.vs_sc.data.settings.AnalyzerSettings
 import com.example.vs_sc.data.settings.AnalyzerSettingsStore
 import com.example.vs_sc.data.settings.DeviceFilters
@@ -52,10 +53,10 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     private val savedSettings = MutableStateFlow<AnalyzerSettings?>(null)
     internal val settings = savedSettings.asStateFlow()
     private val settingsChanges = mutableListOf<(AnalyzerSettings) -> AnalyzerSettings>()
-    private val mqtt = MqttClientManager(viewModelScope, null)
+    private val mqtt = MqttClientManager(viewModelScope, null, SystemClock::elapsedRealtimeNanos)
     internal val mqttConnection = mqtt.state
     private val forwarder = MqttForwarder(
-        viewModelScope, mqtt, elapsedMillis = SystemClock::elapsedRealtime,
+        viewModelScope, mqtt, elapsedNanos = SystemClock::elapsedRealtimeNanos, elapsedMillis = SystemClock::elapsedRealtime,
     )
     internal val mqttForwarding = forwarder.state
     internal val mqttPublishTopic = forwarder.topic
@@ -75,7 +76,8 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     private var exportSnapshot: List<CapturedPacket>? = null
     private var recordingExport: SavedRecording? = null
     private var diagnosticsExport: AnalyzerDiagnostics? = null
-    private var forwardingApproval: String? = null
+    private var forwardingApproval: MqttTargets? = null
+    private var manualForwardingSelection = false
     private var diagnosticsVisible = false
     private var metricsRevision = 0L
     private val performance = MutableStateFlow<AnalyzerDiagnostics?>(null)
@@ -115,9 +117,9 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             combine(
                 mqttConnection.map { it.connected }.distinctUntilChanged(),
-                mqttForwarding.map { it.address }.distinctUntilChanged(),
-            ) { connected, address -> connected to address }.collect { (connected, address) ->
-                if (connected && address != null) resumeForwarding()
+                mqttForwarding.map { it.targets }.distinctUntilChanged(),
+            ) { connected, targets -> connected to targets }.collect { (connected, targets) ->
+                if (connected && targets.addresses.isNotEmpty()) resumeForwarding()
             }
         }
         viewModelScope.launch(Dispatchers.Default) {
@@ -127,13 +129,17 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             while (isActive) {
-                delay(500)
-                val now = SystemClock.elapsedRealtime()
+                delay(150)
                 pipeline.tick {
                     session.tick(SystemClock.elapsedRealtime())
-                    mutableState.value = session.state
+                    publishState()
                 }
-                maintainScan(now)
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(500)
+                maintainScan(SystemClock.elapsedRealtime())
             }
         }
         viewModelScope.launch {
@@ -144,14 +150,15 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
                     val scan = scanDiagnostics.snapshot(SystemClock.elapsedRealtime())
                     val connection = mqttConnection.value.status.label
                     val mqttStats = forwarder.sessionStats()
-                    val (queueSnapshot, packetSnapshot) = withContext(Dispatchers.Default) {
-                        pipeline.queueStats() to metrics.snapshot(SystemClock.elapsedRealtimeNanos())
+                    val (queueSnapshot, packetSnapshot, mqttLatencies) = withContext(Dispatchers.Default) {
+                        Triple(pipeline.queueStats(), metrics.snapshot(SystemClock.elapsedRealtimeNanos()),
+                            forwarder.latencySnapshot())
                     }
                     val now = SystemClock.elapsedRealtime()
                     if (revision == metricsRevision) {
                         performance.value = AnalyzerDiagnostics(
                             System.currentTimeMillis(), now, packetSnapshot, queueSnapshot, recording,
-                            connection, mqttStats, scan,
+                            connection, mqttStats, scan, mqttLatencies,
                         )
                     }
                 }
@@ -180,7 +187,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         val now = SystemClock.elapsedRealtime()
         if (!foreground || scanner.isScanning || retryAt?.let { now < it } == true) return
         val scope = scanScope(state.value) ?: return
-        if (scope.deviceNames.isEmpty()) return
+        if (scope.isEmpty) return
         if (retryAt != null) scanDiagnostics.restart(now, "扫描失败后重试")
         retryAt = null
         val error = scanner.start(
@@ -232,7 +239,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         if (!foreground || !scanRequested) return
         val snapshot = state.value
         val scope = scanScope(snapshot) ?: return
-        if (scope.deviceNames.isEmpty()) {
+        if (scope.isEmpty) {
             if (scanner.isScanning || snapshot.scanning) {
                 forwarder.stop()
                 scanner.stop()
@@ -255,7 +262,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
                 target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis)
         } else {
             (snapshot.devices.asSequence() + snapshot.previousDevices.asSequence())
-                .filter { it.type in scope.deviceNames }
+                .filter { it.type in scope.deviceNames || it.address in scope.forwardingAddresses }
                 .maxOfOrNull { it.lastSeenElapsedMillis } ?: 0L
         }
         scanRecovery.restartReason(now, lastSeen)?.let(::restartScan)
@@ -264,7 +271,9 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     private fun scanScope(snapshot: AnalyzerState): BleScanScope? {
         val filters = savedSettings.value?.deviceFilters ?: return null
         val target = snapshot.target?.device
-        return filters.scanScope(target?.type, target?.address)
+        val scope = filters.scanScope(target?.type, target?.address)
+        return scope.copy(forwardingAddresses = mqttForwarding.value.targets.addresses
+            .filterNot { it == scope.targetAddress }.sorted())
     }
 
     fun stopScan() {
@@ -287,28 +296,35 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
 
     fun select(address: String) {
         val selectedAt = SystemClock.elapsedRealtime()
-        forwardingApproval = null
-        forwarder.stop()
+        if (!manualForwardingSelection) {
+            forwardingApproval = null
+            forwarder.stop()
+        }
         update {
             val previous = state.target
             select(address, selectedAt)
             if (state.target !== previous) {
-                forwarder.select(state.target?.device?.address)
-                viewModelScope.launch { changeSettings { it.copy(lastSelectedAddress = address) } }
+                val device = state.target?.device
+                viewModelScope.launch {
+                    if (!manualForwardingSelection) {
+                        forwarder.select(when (device?.type) {
+                            "SC02" -> MqttTargets(sc02 = device.address)
+                            "SM02" -> MqttTargets(sm02 = device.address)
+                            else -> MqttTargets()
+                        })
+                    }
+                    changeSettings { it.copy(lastSelectedAddress = address) }
+                }
             }
         }
     }
 
     fun goTo(screen: Screen) {
-        if (screen == Screen.DEVICES) {
+        if (screen == Screen.DEVICES && !manualForwardingSelection) {
             forwardingApproval = null
-            forwarder.stop()
+            forwarder.select(MqttTargets())
         }
-        update {
-            val hadTarget = state.target != null
-            goTo(screen)
-            if (hadTarget && state.target == null) forwarder.select(null)
-        }
+        update { goTo(screen) }
     }
     fun showDevices() = update { showDevices() }
     fun inspect(id: Long?) = update { inspect(id) }
@@ -321,7 +337,8 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun prepareMqtt(address: String, username: String, password: String): Boolean {
-        if (savedSettings.value == null || state.value.target == null || mqtt.state.value.active || pendingMqtt != null) return false
+        if (savedSettings.value == null || mqttForwarding.value.targets.addresses.isEmpty() ||
+            mqtt.state.value.active || pendingMqtt != null) return false
         val broker = MqttBroker.parse(address) ?: return false
         changeSettings(saveCredentials = true) { it.copy(broker = broker.address, username = username, password = password) }
         pendingMqtt = MqttRequest(broker, username, password)
@@ -332,7 +349,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         val request = pendingMqtt ?: return
         pendingMqtt = null
         if (!permissionGranted) mqtt.permissionDenied(request.broker)
-        else if (state.value.target != null) mqtt.connect(request.broker, request.username, request.password)
+        else if (mqttForwarding.value.targets.addresses.isNotEmpty()) mqtt.connect(request.broker, request.username, request.password)
     }
 
     fun disconnectMqtt() {
@@ -341,16 +358,34 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setMqttForwarding(enabled: Boolean) {
-        forwardingApproval = mqttForwarding.value.address.takeIf { enabled }
+        forwardingApproval = mqttForwarding.value.targets.takeIf { enabled && it.addresses.isNotEmpty() }
         changeSettings { it.copy(autoForward = enabled) }
         if (enabled) resumeForwarding() else forwarder.stop()
     }
 
     private fun resumeForwarding() {
         val approved = forwardingApproval
-        if (approved != null && foreground && scanner.activeScope?.targetAddress == approved) {
+        if (approved != null && foreground && scanner.activeScope?.addressFilters?.containsAll(approved.addresses) == true) {
             forwarder.setEnabled(true, approved)
         }
+    }
+
+    internal fun selectMqttDevice(type: String, address: String?) {
+        val snapshot = state.value
+        val current = mqttForwarding.value.targets
+        if (address != null && snapshot.target?.device?.let { it.type == type && it.address == address } != true &&
+            (snapshot.devices + snapshot.previousDevices).none { it.type == type && it.address == address }) return
+        val targets = when (type) {
+            "SC02" -> current.copy(sc02 = address).takeIf { address == null || address != current.sm02 }
+            "SM02" -> current.copy(sm02 = address).takeIf { address == null || address != current.sc02 }
+            else -> null
+        } ?: return
+        manualForwardingSelection = true
+        if (targets == current) return
+        forwardingApproval = null
+        forwarder.select(targets)
+        changeSettings { it.copy(autoForward = false) }
+        maintainScan(SystemClock.elapsedRealtime())
     }
 
     internal fun saveMqttPublishTopic(input: String): String? {
@@ -486,8 +521,20 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             pipeline.control {
                 action(session)
-                mutableState.value = session.state
+                publishState()
             }
+        }
+    }
+
+    private fun publishState() {
+        val next = session.state
+        val previous = mutableState.value
+        val latest = next.target?.live
+        mutableState.value = next
+        if (latest != null && (next.screen == Screen.LIVE || next.screen == Screen.DEBUG) &&
+            latest.id != previous.target?.live?.id
+        ) {
+            metrics.publishedToUi(latest.advertisement, SystemClock.elapsedRealtimeNanos())
         }
     }
 

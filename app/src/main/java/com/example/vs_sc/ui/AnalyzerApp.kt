@@ -167,9 +167,9 @@ fun AnalyzerApp(
                     val forwarding by model.mqttForwarding.collectAsStateWithLifecycle()
                     val topic by model.mqttPublishTopic.collectAsStateWithLifecycle()
                     MqttForwardScreen(
-                        state.target, connection, connectMqtt, model::disconnectMqtt,
+                        state.devices, connection, connectMqtt, model::disconnectMqtt,
                         state.scanning, forwarding, model::setMqttForwarding,
-                        topic, model::saveMqttPublishTopic, settings,
+                        topic, model::saveMqttPublishTopic, settings, model::selectMqttDevice,
                     )
                 }
             }
@@ -246,10 +246,15 @@ internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-internal fun displayTime(millis: Long, showMillis: Boolean = false): String = remember(millis, showMillis) {
-    val pattern = if (showMillis) "yyyy-MM-dd HH:mm:ss.SSS" else "yyyy-MM-dd HH:mm:ss"
-    SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
-}
+internal fun displayTime(millis: Long, showMillis: Boolean = false, timeOnly: Boolean = false): String =
+    remember(millis, showMillis, timeOnly) {
+        val pattern = when {
+            timeOnly -> "HH:mm"
+            showMillis -> "yyyy-MM-dd HH:mm:ss.SSS"
+            else -> "yyyy-MM-dd HH:mm:ss"
+        }
+        SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
+    }
 
 internal fun displayProtocol(protocol: Int?) = protocol?.let { "0x${it.hexByte()}" } ?: "未识别"
 

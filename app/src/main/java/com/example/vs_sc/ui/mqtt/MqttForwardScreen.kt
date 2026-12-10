@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -52,8 +53,10 @@ import com.example.vs_sc.data.mqtt.MqttForwarding
 import com.example.vs_sc.data.mqtt.MqttStatus
 import com.example.vs_sc.data.mqtt.PublishRecord
 import com.example.vs_sc.data.mqtt.PublishStatus
+import com.example.vs_sc.data.mqtt.hexSummary
 import com.example.vs_sc.data.settings.AnalyzerSettings
-import com.example.vs_sc.domain.TargetSession
+import com.example.vs_sc.data.ble.hex
+import com.example.vs_sc.domain.DiscoveredDevice
 import com.example.vs_sc.ui.Glyph
 import com.example.vs_sc.ui.Mark
 import com.example.vs_sc.ui.Panel
@@ -62,7 +65,7 @@ import com.example.vs_sc.ui.displayTime
 
 @Composable
 internal fun MqttForwardScreen(
-    target: TargetSession?,
+    devices: List<DiscoveredDevice>,
     connection: MqttConnection,
     connect: (String, String, String) -> Unit,
     disconnect: () -> Unit,
@@ -72,43 +75,78 @@ internal fun MqttForwardScreen(
     publishTopic: String,
     savePublishTopic: (String) -> String?,
     settings: AnalyzerSettings? = AnalyzerSettings(broker = connection.broker?.address),
+    selectDevice: (String, String?) -> Unit,
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        CurrentDevice(target)
-        BrokerSettings(target != null, connection, connect, disconnect, settings)
+        ForwardingDevices(devices, forwarding, selectDevice)
+        BrokerSettings(forwarding.targets.addresses.isNotEmpty(), connection, connect, disconnect, settings)
         ConnectionStatus(connection)
-        ForwardingControl(target, scanning, connection.connected, forwarding, setForwarding, publishTopic, savePublishTopic)
-        val current = forwarding.takeIf { it.address == target?.device?.address } ?: MqttForwarding()
-        PublishStats(current)
-        key(target?.device?.address, target?.selectedAtElapsedMillis) { RecentRecords(current.records) }
+        ForwardingControl(scanning, connection.connected, forwarding, setForwarding, publishTopic, savePublishTopic)
+        PublishStats(forwarding)
+        key(forwarding.targets) { RecentRecords(forwarding.records) }
     }
 }
 
 @Composable
-private fun CurrentDevice(target: TargetSession?) {
+private fun ForwardingDevices(
+    devices: List<DiscoveredDevice>,
+    forwarding: MqttForwarding,
+    select: (String, String?) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
+    var pickingType by rememberSaveable { mutableStateOf<String?>(null) }
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = colors.primaryContainer) {
-        Row(
-            Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Surface(Modifier.size(40.dp), shape = CircleShape, color = colors.primary) {
-                Box(contentAlignment = Alignment.Center) { Glyph(Mark.Bluetooth) }
+        Column(Modifier.padding(horizontal = 13.dp, vertical = 10.dp)) {
+            PanelTitle(Mark.Bluetooth, "转发设备")
+            for ((type, address) in listOf("SC02" to forwarding.targets.sc02, "SM02" to forwarding.targets.sm02)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(type, style = MaterialTheme.typography.labelMedium)
+                        Text(address ?: "未选择", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    TextButton(onClick = { pickingType = type }) {
+                        Text(if (address == null) "选择 $type" else "更换 $type")
+                    }
+                }
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                val device = target?.device
-                val name = target?.latest?.result?.ad?.localName ?: device?.type
-                Text(
-                    if (device == null) "请先选择设备" else "当前设备 $name",
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
-                )
-                if (device != null) Text("${device.address} · ${device.type}", style = MaterialTheme.typography.bodyMedium)
-                Text("仅转发当前选中设备", style = MaterialTheme.typography.bodySmall)
+            when {
+                forwarding.targets.dual -> Text("两台设备的广播可合并发布", style = MaterialTheme.typography.bodySmall)
+                forwarding.targets.addresses.isEmpty() -> Text("请先选择设备", style = MaterialTheme.typography.bodySmall)
             }
         }
+    }
+    pickingType?.let { type ->
+        val choices = devices.filter { it.type == type }
+        val current = if (type == "SC02") forwarding.targets.sc02 else forwarding.targets.sm02
+        AlertDialog(
+            onDismissRequest = { pickingType = null },
+            title = { Text("选择 $type") },
+            text = {
+                if (choices.isEmpty()) Text("暂无可选的 $type 广播设备")
+                else LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                    items(choices, key = { it.address }) { device ->
+                        Column(Modifier.fillMaxWidth().clickable {
+                            select(type, device.address)
+                            pickingType = null
+                        }.padding(vertical = 10.dp)) {
+                            Text(device.address)
+                            val label = if (device.address == current) "当前选择" else "${device.rssi} dBm"
+                            Text(label, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { pickingType = null }) { Text("关闭") } },
+            dismissButton = {
+                if (current != null) TextButton(onClick = {
+                    select(type, null)
+                    pickingType = null
+                }) { Text("取消转发 $type") }
+            },
+        )
     }
 }
 
@@ -232,7 +270,6 @@ private fun PanelTitle(mark: Mark, text: String) {
 
 @Composable
 private fun ForwardingControl(
-    target: TargetSession?,
     scanning: Boolean,
     connected: Boolean,
     forwarding: MqttForwarding,
@@ -240,17 +277,17 @@ private fun ForwardingControl(
     topic: String,
     saveTopic: (String) -> String?,
 ) {
-    val device = target?.device
-    val canForward = device != null && scanning && (connected || forwarding.enabled) && forwarding.address == device.address
+    val hasDevices = forwarding.targets.addresses.isNotEmpty()
+    val canForward = forwarding.enabled || (hasDevices && scanning && connected)
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     var editing by rememberSaveable { mutableStateOf(false) }
     val subtitle = when {
-        device == null -> "选择设备后可开启"
+        !hasDevices -> "选择设备后可开启"
         !connected && forwarding.enabled -> "等待服务器恢复连接"
         !connected -> "连接服务器后可开启"
         !scanning -> "扫描已停止"
-        target?.fresh != true -> "等待 ${device.type} 的新广播"
-        else -> "${device.type} · ${device.address}"
+        forwarding.enabled -> "收到选中设备的新广播后发布"
+        else -> "开启后转发所选设备"
     }
     Panel {
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -319,14 +356,16 @@ private fun PublishStats(forwarding: MqttForwarding) {
             Stat("客户端已提交", forwarding.submitted, ReceivingGreen, Modifier.weight(1f))
             Stat("失败", forwarding.failed, colors.error, Modifier.weight(1f))
         }
-        Text("当前设备会话 · QoS 0", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+        Text("QoS 0 · 客户端完成 ${forwarding.stats.completed} 条消息 · 合并 ${forwarding.stats.merged} 条消息",
+            Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
         Text(
-            "跳过 ${forwarding.skipped} · 断线 ${forwarding.unavailable} · 繁忙 ${forwarding.busy} · 空广播 ${forwarding.invalid}",
+            "跳过 ${forwarding.skipped} · 断线 ${forwarding.unavailable} · 繁忙 ${forwarding.busy} · 空广播 ${forwarding.invalid} · 取消 ${forwarding.stats.cancelled}",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
         )
         forwarding.lastAttemptAt?.let {
             Text("最近发送 ${displayTime(it)}", style = MaterialTheme.typography.bodySmall)
         }
+        forwarding.lastFailure?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
     }
 }
 
@@ -361,10 +400,12 @@ private fun RecentRecords(records: List<PublishRecord>) {
             ) {
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(record.status.label, color = tint, style = MaterialTheme.typography.labelLarge)
-                    Text("${displayTime(record.time)} · ${record.rssi} dBm", style = MaterialTheme.typography.bodySmall)
-                    Text(record.address, style = MaterialTheme.typography.bodySmall)
+                    Text(displayTime(record.time), style = MaterialTheme.typography.bodySmall)
+                    for (broadcast in record.broadcasts) {
+                        Text("${broadcast.ad.address} · ${broadcast.ad.rssi} dBm", style = MaterialTheme.typography.bodySmall)
+                        Text(broadcast.hexSummary(), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    }
                     Text(record.topic, style = MaterialTheme.typography.bodySmall)
-                    Text(record.hexSummary, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                     record.reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
@@ -381,8 +422,10 @@ private fun RecentRecords(records: List<PublishRecord>) {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(record.topic)
-                        Text("原始 HEX", fontWeight = FontWeight.Bold)
-                        Text(record.rawHex, fontFamily = FontFamily.Monospace)
+                        for (broadcast in record.broadcasts) {
+                            Text("原始 HEX · ${broadcast.ad.address}", fontWeight = FontWeight.Bold)
+                            Text(broadcast.raw.hex(), fontFamily = FontFamily.Monospace)
+                        }
                         Text("JSON Payload", fontWeight = FontWeight.Bold)
                         Text(record.json, fontFamily = FontFamily.Monospace)
                     }

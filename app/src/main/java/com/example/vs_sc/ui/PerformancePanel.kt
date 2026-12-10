@@ -144,8 +144,10 @@ private fun DiagnosticsDetails(data: AnalyzerDiagnostics) {
     DiagnosisTitle("MQTT 转发")
     DiagnosisLine("${data.mqttConnection} · 待处理 ${mqtt.pending} · 峰值 ${mqtt.peak}")
     DiagnosisLine("尝试 ${mqtt.attempts} · 提交 ${mqtt.submitted} · 客户端完成 ${mqtt.completed} · 失败 ${mqtt.failed}")
+    DiagnosisLine("广播提交 ${mqtt.submittedBroadcasts} · 广播完成 ${mqtt.completedBroadcasts} · 双设备合并 ${mqtt.merged} 条消息")
     DiagnosisLine("繁忙 ${mqtt.busy} · 断线 ${mqtt.unavailable} · 空广播 ${mqtt.invalid} · 已取消 ${mqtt.cancelled}")
     DiagnosisLine("QoS 0 完成为客户端回调，Broker 不回执")
+    for ((phase, latency) in data.mqttLatencies) Latency(phase.label, latency)
     val scan = data.scan
     DiagnosisTitle("扫描与恢复")
     val state = when {
@@ -168,6 +170,7 @@ private fun Latencies(label: String, window: LatencyWindow) {
     Latency("解析排队", window.queue)
     Latency("协议处理", window.parse)
     Latency("接收到解析完成", window.total)
+    Latency("BLE 回调 → UI 状态", window.ui)
 }
 
 @Composable
