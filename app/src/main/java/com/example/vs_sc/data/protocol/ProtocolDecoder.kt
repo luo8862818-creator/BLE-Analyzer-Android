@@ -20,12 +20,16 @@ enum class BroadcastFormat(val label: String, val isTelemetry: Boolean = false) 
     WINDOWS("Windows 模拟传感广播", true),
     ALARM("报警数据广播"),
     ALARM_BEACON("报警 iBeacon"),
+    SM02_TELEMETRY("SM02 传感广播", true),
 }
 
 data class BroadcastPayload(val structure: AdStructure, val format: BroadcastFormat) {
     val protocol: Int? get() = structure.data.getOrNull(2)?.unsigned()
     val bytes: ByteArray get() = structure.data.drop(3).toByteArray()
     val offset: Int get() = structure.offset + 5
+    val dataType: Int? get() = if (format == BroadcastFormat.SM02_TELEMETRY) {
+        structure.data.getOrNull(3)?.unsigned()
+    } else null
 }
 
 enum class PacketStatus(val label: String) {
@@ -41,6 +45,9 @@ enum class FieldStatus(val label: String) {
     INVALID("协议定义的无效值"),
     MISSING("字节缺失"),
     RESERVED("协议保留"),
+    OUT_OF_RANGE("超出协议范围"),
+    NOT_SUPPORTED("无血压功能"),
+    UNCONFIRMED("待研发确认"),
 }
 
 data class FieldTrace(
@@ -54,6 +61,7 @@ data class FieldTrace(
     val formula: String?,
     val value: String?,
     val status: FieldStatus,
+    val assessment: String? = null,
 ) {
     val offsetLabel: String get() = if (size == 1) "Byte $offset" else "Byte $offset–${offset + size - 1}"
 }
@@ -71,6 +79,7 @@ data class ProtocolResult(
     val format: BroadcastFormat? = payload?.format,
 ) {
     val isTelemetry: Boolean get() = format?.isTelemetry == true
+    val dataType: Int? get() = payload?.dataType
 }
 
 data class CustomLength(val actual: Int, val fieldTotal: Int, val documented: Int)
@@ -91,6 +100,7 @@ object ProtocolDecoder {
     fun decode(deviceType: String, ad: AdParseResult): ProtocolResult {
         val manufacturers = ad.manufacturers()
         val matches = manufacturers.filter { it.isVs }
+        if (deviceType == "SM02") return decodeSm02(ad, manufacturers, matches)
         val servicePayloads = if (deviceType == "SC02") {
             ad.structures.mapNotNull { structure -> serviceFormat(structure)?.let { BroadcastPayload(structure, it) } }
         } else emptyList()
@@ -99,9 +109,6 @@ object ProtocolDecoder {
         val protocol = payload?.protocol
         val errors = ad.errors.toMutableList()
         val base = ProtocolResult(ad, manufacturers, protocol, PacketStatus.ERROR, errors = errors, payload = payload)
-        if (deviceType == "SM02") {
-            return base.copy(status = PacketStatus.UNSUPPORTED, errors = errors + "暂不支持解析：缺少 SM02 协议定义")
-        }
         if (payload == null && matches.isEmpty() && servicePayloads.isEmpty() && errors.isEmpty()) {
             if (deviceType == "SC02" && manufacturers.any { it.isSc02AlarmBeacon() }) {
                 return base.copy(status = PacketStatus.SUCCESS, format = BroadcastFormat.ALARM_BEACON)
@@ -148,6 +155,61 @@ object ProtocolDecoder {
             else -> PacketStatus.ERROR
         }
         return base.copy(status = status, fields = fields, errors = errors, warnings = warnings, length = length)
+    }
+
+    private fun decodeSm02(
+        ad: AdParseResult,
+        manufacturers: List<ManufacturerData>,
+        matches: List<ManufacturerData>,
+    ): ProtocolResult {
+        val payload = matches.singleOrNull()?.let { BroadcastPayload(it.structure, BroadcastFormat.SM02_TELEMETRY) }
+        val protocol = payload?.protocol
+        val base = ProtocolResult(ad, manufacturers, protocol, PacketStatus.ERROR,
+            errors = ad.errors, payload = payload, format = null)
+        if (payload == null) {
+            val error = when {
+                matches.size > 1 -> "存在多条 VS 厂商数据，无法确定 SM02 广播内容"
+                manufacturers.isNotEmpty() -> "厂商标识不匹配（预期 56 53，即 VS）"
+                ad.structures.any { it.type !in 0x01..0x0A } -> "未找到 SM02 的 VS 厂商数据"
+                else -> null
+            }
+            return when {
+                error != null -> base.copy(errors = base.errors + error)
+                base.errors.isEmpty() -> base.copy(status = PacketStatus.NO_DATA)
+                else -> base
+            }
+        }
+        if (protocol == null) return base.copy(errors = base.errors + "SM02 广播缺少协议号")
+        if (protocol != Sm02Decoder.PROTOCOL) {
+            return base.copy(status = PacketStatus.UNSUPPORTED,
+                errors = base.errors + "不支持的 SM02 协议号 0x${protocol.hexByte()}")
+        }
+        val dataType = payload.dataType
+        if (dataType != null && dataType != Sm02Decoder.DATA_TYPE) {
+            return base.copy(status = PacketStatus.UNSUPPORTED,
+                errors = base.errors + "不支持的 SM02 Data Type 0x${dataType.hexByte()}")
+        }
+        val bytes = payload.bytes
+        val expected = Sm02Decoder.PAYLOAD_LENGTH
+        val errors = base.errors.toMutableList()
+        val warnings = mutableListOf<String>()
+        when {
+            dataType == null -> errors += "SM02 广播缺少 Data Type"
+            bytes.size < expected -> errors += "SM02 Data Value 长度不足（实际 ${bytes.size - 1} 字节，预期 ${expected - 1} 字节）"
+            bytes.size > expected -> warnings += "额外的 ${bytes.size - expected} 字节保留在原始广播中"
+        }
+        val fields = if (dataType == null) emptyList() else Sm02Decoder.decode(bytes)
+        if (bytes.getOrNull(10)?.unsigned() in 0 until Sm02Decoder.DEFAULT_QUALITY_THRESHOLD) {
+            warnings += Sm02Decoder.LOW_QUALITY
+        }
+        val status = when {
+            errors.isEmpty() -> PacketStatus.SUCCESS
+            fields.any { it.status != FieldStatus.MISSING } -> PacketStatus.PARTIAL
+            else -> PacketStatus.ERROR
+        }
+        return base.copy(status = status, fields = fields, errors = errors, warnings = warnings,
+            length = CustomLength(bytes.size, expected, expected),
+            format = payload.format.takeIf { dataType != null })
     }
 
     private fun decodeAlarm(base: ProtocolResult, protocol: Int, custom: ByteArray): ProtocolResult {

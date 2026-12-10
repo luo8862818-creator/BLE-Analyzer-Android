@@ -23,6 +23,13 @@ internal const val SC02_ALARM_SAMPLE =
 internal const val SC02_ALARM_BEACON =
     "02 01 06 1A FF 4C 00 02 15 4F 21 C9 49 BF A0 4F BC 90 74 1D 65 AA 38 45 C4 00 01 00 01 C5"
 
+internal const val SM02_SAMPLE =
+    "02 01 06 05 09 53 4D 30 32 15 FF 56 53 01 03 19 06 FF FF 15 14 35 64 43 21 48 0E 3F 6A 44 26"
+
+internal fun sm02Raw(vararg changes: Pair<Int, Int>): ByteArray = bytes(SM02_SAMPLE).apply {
+    for ((offset, value) in changes) this[14 + offset] = value.toByte()
+}
+
 internal fun bytes(hex: String): ByteArray = hex.trim().split(Regex("\\s+"))
     .map { it.toInt(16).toByte() }.toByteArray()
 
@@ -264,12 +271,151 @@ class ProtocolDecoderTest {
         val sm02 = ProtocolDecoder.decode("SM02", AdStructureParser.parse(bytes(SC02_SAMPLE)))
         assertEquals(PacketStatus.UNSUPPORTED, sm02.status)
         assertTrue(sm02.fields.isEmpty())
-        assertTrue(sm02.errors.any { it.contains("缺少 SM02 协议定义") })
+        assertTrue(sm02.errors.any { it.contains("不支持的 SM02 协议号") })
         val withoutVendor = ProtocolDecoder.decode("SM02", ad)
         assertNull(withoutVendor.protocol)
-        assertEquals(PacketStatus.UNSUPPORTED, withoutVendor.status)
+        assertEquals(PacketStatus.NO_DATA, withoutVendor.status)
     }
 
+    @Test
+    fun sm02SampleMatchesEveryFieldAndPayloadOffset() {
+        val raw = sm02Raw()
+        val result = decodeSm02(raw)
+        assertEquals(PacketStatus.SUCCESS, result.status)
+        assertEquals(BroadcastFormat.SM02_TELEMETRY, result.format)
+        assertEquals(1, result.protocol)
+        assertEquals(3, result.dataType)
+        assertEquals(17, result.length?.actual)
+        assertEquals(14, result.payload?.offset)
+        assertArrayEquals(raw.copyOfRange(14, 31), result.payload?.bytes)
+        assertEquals(16, result.fields.size)
+        field(result, "固件代号", 1, "19", "25")
+        field(result, "协议 MAC", 2, "06 FF FF 15", "C4:D1:06:FF:FF:15")
+        field(result, "时区", 6, "14", "UTC+05:00")
+        field(result, "工作模式", 7, "35", "仓储模式")
+        field(result, "时间同步", 7, "35", "已同步")
+        field(result, "睡眠阶段", 7, "35", "浅睡")
+        field(result, "电量", 8, "64", "100%")
+        field(result, "产品类型", 9, "43", "睡眠带")
+        field(result, "在离位状态", 9, "43", "体动")
+        field(result, "BCG 信号质量", 10, "21", "33")
+        field(result, "心率", 11, "48", "72 bpm")
+        field(result, "呼吸率", 12, "0E", "14 次/分")
+        field(result, "HRV SDNN", 13, "3F", "63")
+        field(result, "收缩压", 14, "6A", "106 mmHg")
+        field(result, "舒张压", 15, "44", "68 mmHg")
+        field(result, "电压", 16, "26", "2380 mV")
+        assertEquals("00110101", result.fields.single { it.name == "工作模式" }.binary)
+        assertEquals("20 × 15 = 300 分钟", result.fields.single { it.name == "时区" }.formula)
+        assertEquals("38 × 10 + 2000 = 2380 mV", result.fields.last().formula)
+        assertTrue(result.warnings.any { it.contains("可靠性降低") })
+        assertTrue(result.fields.filter { it.offset in 11..15 }.all { it.assessment?.contains("待研发确认") == true })
+        for (trace in result.fields) {
+            val absolute = result.payload!!.offset + trace.offset
+            assertEquals(trace.rawHex, raw.copyOfRange(absolute, absolute + trace.size).hex())
+        }
+    }
+
+    @Test
+    fun sm02RejectsWrongIdentifiersAndDistinguishesMissingAndExtraBytes() {
+        val wrongVendor = decodeSm02(sm02Raw().apply { this[11] = 0x53 })
+        val wrongProtocol = decodeSm02(sm02Raw().apply { this[13] = 2 })
+        val wrongType = decodeSm02(sm02Raw(0 to 2))
+        val duplicate = decodeSm02(sm02Raw() + bytes("04 FF 56 53 01"))
+        assertEquals(PacketStatus.ERROR, wrongVendor.status)
+        assertEquals(PacketStatus.UNSUPPORTED, wrongProtocol.status)
+        assertEquals(PacketStatus.UNSUPPORTED, wrongType.status)
+        assertEquals(2, wrongType.dataType)
+        assertEquals(PacketStatus.ERROR, duplicate.status)
+        assertTrue(duplicate.errors.any { it.contains("多条 VS") })
+        for (result in listOf(wrongVendor, wrongProtocol, wrongType, duplicate)) {
+            assertFalse(result.isTelemetry)
+            assertTrue(result.fields.isEmpty())
+        }
+        val noType = decodeSm02(sm02Raw().copyOf(14).apply { this[9] = 4 })
+        assertEquals(PacketStatus.ERROR, noType.status)
+        assertTrue(noType.errors.any { it.contains("缺少 Data Type") })
+        val truncated = decodeSm02(sm02Raw().copyOf(18))
+        assertEquals(PacketStatus.PARTIAL, truncated.status)
+        field(truncated, "协议 MAC", 2, "06 FF", null, FieldStatus.MISSING)
+        field(truncated, "模式相关字段", 16, "", null, FieldStatus.MISSING)
+        val shortAd = decodeSm02(sm02Raw().copyOf(30).apply { this[9] = 0x14 })
+        assertEquals(PacketStatus.PARTIAL, shortAd.status)
+        field(shortAd, "电压", 16, "", null, FieldStatus.MISSING)
+        val extra = decodeSm02((sm02Raw() + bytes("AB")).apply { this[9] = 0x16 })
+        assertEquals(PacketStatus.SUCCESS, extra.status)
+        assertEquals(18, extra.length?.actual)
+        assertTrue(extra.warnings.any { it.contains("额外的 1 字节") })
+        field(extra, "电压", 16, "26", "2380 mV")
+    }
+
+    @Test
+    fun sm02NumericBoundariesDistinguishSentinelsAndOutOfRangeValues() {
+        data class Bounds(val name: String, val offset: Int, val normal: IntRange, val invalid255: Boolean)
+        val bounds = listOf(
+            Bounds("电量", 8, 0..100, false), Bounds("BCG 信号质量", 10, 0..100, false),
+            Bounds("心率", 11, 50..200, true), Bounds("呼吸率", 12, 0..100, true),
+            Bounds("HRV SDNN", 13, 3..120, true), Bounds("收缩压", 14, 80..180, true),
+            Bounds("舒张压", 15, 50..100, true), Bounds("HRV 数据质量", 16, 0..100, true),
+        )
+        for ((name, offset, normal, invalid255) in bounds) {
+            val samples = listOf(normal.first - 1, normal.first, normal.last, normal.last + 1, 254, 255)
+            for (sample in samples.filter { it >= 0 }) {
+                val result = decodeSm02(sm02Raw(7 to 2, offset to sample))
+                val field = result.fields.single { it.name == name }
+                val expected = when {
+                    sample in normal -> FieldStatus.VALID
+                    sample == 254 && offset in 14..15 -> FieldStatus.NOT_SUPPORTED
+                    sample == 255 && invalid255 -> FieldStatus.INVALID
+                    else -> FieldStatus.OUT_OF_RANGE
+                }
+                assertEquals("$name raw=$sample", expected, field.status)
+                assertEquals(expected == FieldStatus.VALID, field.value != null)
+                assertEquals(PacketStatus.SUCCESS, result.status)
+            }
+        }
+        for (quality in listOf(34, 35, 100)) {
+            val result = decodeSm02(sm02Raw(7 to 2, 10 to quality))
+            assertEquals(quality < 35, result.warnings.any { it.contains("可靠性降低") })
+            assertEquals(quality < 35, result.fields.single { it.name == "心率" }.assessment != null)
+        }
+    }
+
+    @Test
+    fun sm02ModePresenceAndReservedCodesControlAssessment() {
+        for ((mode, name) in listOf("无效模式", "仓储模式", "性能模式", "省电模式").withIndex()) {
+            val result = decodeSm02(sm02Raw(7 to (0x48 or mode)))
+            assertEquals(name, result.fields.single { it.name == "工作模式" }.value)
+            assertEquals("未同步", result.fields.single { it.name == "时间同步" }.value)
+            assertEquals("深睡", result.fields.single { it.name == "睡眠阶段" }.value)
+            val last = result.fields.last()
+            when (mode) {
+                0 -> field(result, "模式相关字段", 16, "26", "原始值 38", FieldStatus.RESERVED)
+                1 -> field(result, "电压", 16, "26", "2380 mV")
+                else -> field(result, "HRV 数据质量", 16, "26", "38")
+            }
+            assertTrue(last.rule.contains(if (mode == 0) "未定义" else name))
+        }
+        for ((stage, name) in listOf(null, "清醒", "快速眼动", "浅睡", "深睡", null).withIndex()) {
+            val result = decodeSm02(sm02Raw(7 to ((stage shl 4) or 2)))
+            val trace = result.fields.single { it.name == "睡眠阶段" }
+            assertEquals(name, trace.value)
+            assertEquals(if (stage == 0) FieldStatus.INVALID else if (stage == 5) FieldStatus.RESERVED else FieldStatus.VALID, trace.status)
+        }
+        for (presence in listOf(0, 1, 2, 3, 4, 5, 15)) {
+            val result = decodeSm02(sm02Raw(6 to 0xF0, 7 to 2, 9 to (0x90 or presence)))
+            val presenceTrace = result.fields.single { it.name == "在离位状态" }
+            assertEquals(if (presence == 5) FieldStatus.RESERVED else FieldStatus.VALID, presenceTrace.status)
+            assertEquals(presence in listOf(0, 1, 5), result.fields.last().assessment != null)
+            assertEquals(presence in listOf(0, 1, 5), result.fields.single { it.name == "HRV SDNN" }.assessment != null)
+            field(result, "产品类型", 9, (0x90 or presence).toString(16).uppercase(), null, FieldStatus.RESERVED)
+            field(result, "时区", 6, "F0", null, FieldStatus.UNCONFIRMED)
+        }
+        val missingQuality = decodeSm02(sm02Raw(7 to 2, 16 to 255))
+        assertEquals("HRV 数据质量不可用", missingQuality.fields.single { it.name == "HRV SDNN" }.assessment)
+    }
+
+    private fun decodeSm02(raw: ByteArray) = ProtocolDecoder.decode("SM02", AdStructureParser.parse(raw))
     private fun decode(raw: ByteArray): ProtocolResult = ProtocolDecoder.decode("SC02", AdStructureParser.parse(raw))
 
     private fun field(result: ProtocolResult, name: String, offset: Int, raw: String, value: String?, status: FieldStatus = FieldStatus.VALID) {

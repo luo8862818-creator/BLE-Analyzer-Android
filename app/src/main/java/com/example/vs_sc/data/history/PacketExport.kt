@@ -3,6 +3,7 @@ package com.example.vs_sc.data.history
 import com.example.vs_sc.data.ble.hex
 import com.example.vs_sc.data.ble.hexByte
 import com.example.vs_sc.domain.CapturedPacket
+import com.google.gson.Gson
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Writer
@@ -19,16 +20,25 @@ object PacketExport {
         dateFormat.timeZone = TimeZone.getTimeZone("UTC")
         when (format) {
             ExportFormat.CSV -> {
-                writer.write("time_utc,time_millis,address,device_type,rssi_dbm,raw_hex,protocol,status,errors,warnings,broadcast_format\r\n")
+                val includeSm02 = packets.any { it.deviceType == "SM02" }
+                val gson = if (includeSm02) Gson() else null
+                writer.write("time_utc,time_millis,address,device_type,rssi_dbm,raw_hex,protocol,status,errors,warnings,broadcast_format")
+                if (includeSm02) writer.write(",data_type,payload_offset,fields_json")
+                writer.write("\r\n")
                 for (packet in packets) {
                     val ad = packet.advertisement
                     val result = packet.result
-                    val cells = listOf(
+                    val cells = mutableListOf(
                         dateFormat.format(Date(ad.receivedAtMillis)), ad.receivedAtMillis.toString(), ad.address,
                         packet.deviceType, ad.rssi.toString(), ad.raw.hex(), result.protocol?.let { "0x${it.hexByte()}" }.orEmpty(),
                         result.status.name, result.errors.joinToString(" | "), result.warnings.joinToString(" | "),
                         result.format?.name.orEmpty(),
                     )
+                    if (gson != null) {
+                        cells += result.dataType?.let { "0x${it.hexByte()}" }.orEmpty()
+                        cells += result.payload?.offset?.toString().orEmpty()
+                        cells += gson.toJson(result.fields)
+                    }
                     writer.write(cells.joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" })
                     writer.write("\r\n")
                 }
@@ -57,6 +67,7 @@ object PacketExport {
             .put("protocol", result.protocol ?: JSONObject.NULL)
             .put("broadcastFormat", result.format?.name ?: JSONObject.NULL)
             .put("payloadOffset", result.payload?.offset ?: JSONObject.NULL)
+            .apply { if (packet.deviceType == "SM02") put("dataType", result.dataType ?: JSONObject.NULL) }
             .put("status", result.status.name)
             .put("errors", JSONArray(result.errors))
             .put("warnings", JSONArray(result.warnings))
@@ -78,6 +89,7 @@ object PacketExport {
                     .put("rawHex", it.rawHex).put("binary", it.binary).put("rule", it.rule)
                     .put("intermediate", it.intermediate ?: JSONObject.NULL).put("formula", it.formula ?: JSONObject.NULL)
                     .put("value", it.value ?: JSONObject.NULL).put("status", it.status.name)
+                    .apply { it.assessment?.let { assessment -> put("assessment", assessment) } }
             }))
     }
 }

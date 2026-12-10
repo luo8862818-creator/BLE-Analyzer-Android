@@ -1,6 +1,6 @@
 # VS 蓝牙分析器
 
-Android 原生 Kotlin / Jetpack Compose 应用。通过手机蓝牙扫描 **SC02** 和 **SM02** 广播。SC02 支持 V1.8 的普通传感广播、报警广播和 Windows 模拟广播。SM02 支持发现、选择和原始广播调试。
+Android 原生 Kotlin / Jetpack Compose 应用。通过手机蓝牙扫描 **SC02** 和 **SM02** 广播。SC02 支持 V1.8 的普通传感广播、报警广播和 Windows 模拟广播。SM02 支持 V1.0.5 第 2 章的传感广播解析、实时展示、协议调试和导出。
 
 ## 构建与测试
 
@@ -12,9 +12,9 @@ Android 原生 Kotlin / Jetpack Compose 应用。通过手机蓝牙扫描 **SC02
 .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest
 ```
 
-APK 位于 `app/build/outputs/apk/debug/app-debug.apk`，单元测试报告位于 `app/build/reports/tests/testDebugUnitTest/index.html`。单元测试覆盖需求中的完整 SC02 报文、0x03 新增字段、无效值、AD 和 Custom Data 长度错误、SM02、RSSI 排序、同名地址隔离、超时、历史和 CSV。
+APK 位于 `app/build/outputs/apk/debug/app-debug.apk`，单元测试报告位于 `app/build/reports/tests/testDebugUnitTest/index.html`。单元测试覆盖 SC02 和 SM02 样本、协议识别、字段范围、缺失字节、RSSI 排序、同名地址隔离、超时、历史和 CSV。
 
-连接目标测试设备后，可使用 `.\gradlew.bat :app:connectedDebugAndroidTest` 运行 Android 测试。实时页、协议调试页和 JSON 导出测试使用需求中的 SC02 样本。
+连接测试手机后，可使用 `.\gradlew.bat :app:connectedDebugAndroidTest` 运行 Android 测试。实时页、协议调试页和 JSON 导出测试使用 SC02 和 SM02 的样本广播。
 
 ## 使用与权限
 
@@ -25,7 +25,15 @@ APK 位于 `app/build/outputs/apk/debug/app-debug.apk`，单元测试报告位�
 
 应用读取 `ScanResult.device.address` 来区分本次扫描会话中的设备，蓝牙隐私地址可能随时间变化。Android 12 及以上使用 `neverForLocation`，系统可能会过滤某些信标。[Android 蓝牙权限说明](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions)
 
-## 已知协议差异
+## SM02 V1.0.5
+
+“只显示可解析”识别带唯一 VS 厂商段 `56 53`、协议号 `0x01` 和 Data Type `0x03` 的 SM02。实时页按 Android 蓝牙地址更新选中设备，显示电量、在离位状态、BCG 指标和模式相关字段。协议 MAC 显示在设备信息页，实时体征在 10 秒内没有新的可解析广播时清空。
+
+Data Type 位于载荷的 Byte 0，后续 16 字节为 Data Value。调试页列出 Data 索引、广播绝对偏移、HEX、位域和换算过程。短包和未知类型保留在历史中供调试。SM02 CSV 追加 `data_type`、`payload_offset` 和 `fields_json` 列，JSON 记录包含 Data Type 和字段评估。
+
+仓储模式的 Data[16] 按 `raw × 10 + 2000` 换算成 mV。性能和省电模式的 Data[16] 表示 HRV 数据质量。仓储模式下 Data[11]～Data[15] 仅按报文值展示，并标明有效性待确认。固件号显示为代号，高位为 1 的时区编码保留原字节，等待负时区编码和固件版本映射确认。SM02 功能范围为广播接收。
+
+## SC02 已知协议差异
 
 | SC02 协议号 | 字段长度合计 | V1.8 声明长度 |
 | --- | ---: | ---: |
@@ -39,6 +47,8 @@ V1.8 第 1.4 节的报警服务数据以 `16 53 43` 开头。报警协议 0x01 �
 ## 真机核对
 
 在手机附近开启 SC02，选中对应地址，从协议调试页复制 RAW HEX，并按实际协议号比对 Custom Data 与逐字段计算。若附近有两台同名设备，核对设备切换前后历史中的蓝牙地址。暂停目标设备广播可核对接收超时。
+
+唤醒 SM02 后，在 nRF Connect 的扫描页采集原始广播 HEX。回到 App 按 Android 蓝牙地址选设备，在“调试 → 原始数据”中比对 VS 厂商段、协议号和 Data Type。以 Data Type 的绝对偏移为起点，逐项核对 Data[1]～Data[16]。切换到另一台同名 SM02，核对两台设备的实时值和历史地址。让目标模组停止广播 10 秒，检查实时值清空和历史保留。
 
 连接真机后，可通过 ADB 安装调试 APK。
 

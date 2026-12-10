@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.vs_sc.data.protocol.FieldStatus
 import com.example.vs_sc.data.ble.hex
 import com.example.vs_sc.data.ble.hexByte
 import com.example.vs_sc.data.history.ExportFormat
@@ -144,8 +145,17 @@ internal fun ProtocolDebugScreen(
                         }
                         packet.result.payload?.let { payload -> item {
                             Panel {
-                                Text("${payload.format.label} · 自定义数据 ${payload.bytes.size} 字节", fontWeight = FontWeight.SemiBold)
-                                SelectionContainer { HexText(payload.bytes.hex().ifEmpty { "无自定义数据" }) }
+                                val bytes = payload.bytes
+                                if (packet.deviceType == "SM02") {
+                                    Text("SM02 厂商数据", fontWeight = FontWeight.SemiBold)
+                                    Text("Company ID 56 53 · 协议 ${displayProtocol(payload.protocol)}")
+                                    Text("Data Type ${displayProtocol(payload.dataType)}")
+                                    Text("Data Value（${(bytes.size - 1).coerceAtLeast(0)} 字节）")
+                                    SelectionContainer { HexText(bytes.drop(1).toByteArray().hex().ifEmpty { "无数据字节" }) }
+                                } else {
+                                    Text("${payload.format.label} · 自定义数据 ${bytes.size} 字节", fontWeight = FontWeight.SemiBold)
+                                    SelectionContainer { HexText(bytes.hex().ifEmpty { "无自定义数据" }) }
+                                }
                             }
                         } }
                     }
@@ -226,6 +236,7 @@ private data class ParseLine(
 
 private fun LazyListScope.parseTable(packet: CapturedPacket) {
     val result = packet.result
+    val isSm02 = packet.deviceType == "SM02"
     val raw = packet.advertisement.raw
     item {
         Column {
@@ -246,7 +257,8 @@ private fun LazyListScope.parseTable(packet: CapturedPacket) {
             add(ParseLine(offset.toString(), entry.length.hexByte(), "AD 长度", entry.length.toString()))
             add(ParseLine((offset + 1).toString(), entry.type.hexByte(), entry.meaning, "0x${entry.type.hexByte()}"))
             if (manufacturer != null) {
-                add(ParseLine(offsets(offset + 2, manufacturer.identifier.size), manufacturer.identifier.hex(), "厂商标识",
+                add(ParseLine(offsets(offset + 2, manufacturer.identifier.size), manufacturer.identifier.hex(),
+                    if (isSm02) "Company ID" else "厂商标识",
                     if (manufacturer.isVs) "VS" else manufacturer.identifier.hex()))
             } else {
                 val uuid = entry.data.take(2).toByteArray()
@@ -257,13 +269,29 @@ private fun LazyListScope.parseTable(packet: CapturedPacket) {
             if (protocol != null) {
                 add(ParseLine((offset + 4).toString(), protocol.hexByte(), "协议号", displayProtocol(protocol)))
             }
+            if (isSm02 && payload != null) {
+                val dataType = payload.dataType
+                add(ParseLine(payload.offset.toString(), dataType?.hexByte().orEmpty(), "Data Type（Data[0]）",
+                    dataType?.let(::displayProtocol) ?: "字节缺失"))
+                val bytes = payload.bytes
+                if (bytes.size > 1) {
+                    add(ParseLine(offsets(payload.offset + 1, bytes.size - 1), bytes.drop(1).toByteArray().hex(),
+                        "Data Value", "${bytes.size - 1} 字节"))
+                }
+            }
             if (payload != null && result.fields.isNotEmpty()) {
                 for (trace in result.fields) {
-                    val calculation = listOfNotNull(trace.name, trace.rule, trace.intermediate, trace.formula).joinToString("\n")
+                    val name = if (isSm02) "Data[${offsets(trace.offset, trace.size)}] ${trace.name}" else trace.name
+                    val binary = trace.binary.takeIf { isSm02 && it.isNotEmpty() }
+                    val calculation = listOfNotNull(name, binary, trace.rule, trace.intermediate, trace.formula).joinToString("\n")
+                    val value = if (isSm02 && trace.value != null) {
+                        val status = if (trace.status == FieldStatus.VALID) "编码有效" else trace.status.label
+                        listOfNotNull(trace.value, status, trace.assessment).joinToString("\n")
+                    } else trace.value ?: trace.status.label
                     add(ParseLine(offsets(payload.offset + trace.offset, trace.size), trace.rawHex, calculation,
-                        trace.value ?: trace.status.label, highlight = trace.name == "温度" || trace.name == "湿度"))
+                        value, highlight = trace.name == "温度" || trace.name == "湿度"))
                 }
-            } else {
+            } else if (!isSm02 || payload == null) {
                 val custom = payload?.bytes ?: manufacturer?.takeIf { it.isVs }?.custom
                 if (custom != null && custom.isNotEmpty()) {
                     add(ParseLine(offsets(offset + 5, custom.size), custom.hex(), "自定义数据", "—"))

@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.vs_sc.data.protocol.BroadcastFormat
+import com.example.vs_sc.data.protocol.FieldStatus
 import com.example.vs_sc.data.protocol.FieldTrace
 import com.example.vs_sc.data.protocol.PacketStatus
 import com.example.vs_sc.domain.TargetSession
@@ -42,12 +43,14 @@ private val metricIcons = mapOf(
     "疲劳值" to Mark.Battery, "压力值" to Mark.Gauge, "电压" to Mark.Battery, "运行时间百分比" to Mark.Clock,
 )
 private val metricLabels = mapOf("日活动量" to "活动量", "平均活动强度" to "平均强度", "当前活动强度" to "当前强度")
+private val sm02DeviceFields = listOf("固件代号", "协议 MAC", "时区", "工作模式", "时间同步", "睡眠阶段")
 
 @Composable
 internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
     var tab by rememberSaveable { mutableStateOf(0) }
     val packet = target.live
-    val telemetry = target.liveTelemetry ?: packet?.takeIf { it.result.isTelemetry }
+    val isSm02 = target.device.type == "SM02"
+    val telemetry = target.liveTelemetry ?: packet?.takeIf { !isSm02 && it.result.isTelemetry }
     val fields = telemetry?.result?.fields.orEmpty().associateBy { it.name }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize()) {
@@ -84,8 +87,25 @@ internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
                         )
                     }
                 }
-                if (target.device.type == "SM02") {
-                    item { Panel { Text("暂不支持解析：缺少 SM02 协议定义") } }
+                if (isSm02) {
+                    if ((telemetry == null && scanning) || (packet != null && telemetry?.id != packet.id)) item {
+                        Panel {
+                            if (scanning && telemetry == null) Text("等待 SM02 传感广播")
+                            packet?.result?.errors?.firstOrNull()?.let { Text(it, color = colors.error) }
+                            if (telemetry != null) {
+                                Text("最近传感数据 · ${displayTime(telemetry.advertisement.receivedAtMillis, true)}",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    if (telemetry != null) {
+                        item { Sm02Group("设备状态", fields, listOf("电量", "产品类型", "在离位状态", "电压", "模式相关字段")) }
+                        item { Sm02Group("BCG 指标", fields, listOf("BCG 信号质量", "心率", "呼吸率")) }
+                        item {
+                            Sm02Group("HRV / 血压", fields,
+                                listOf("HRV SDNN", "收缩压", "舒张压", "HRV 数据质量"))
+                        }
+                    }
                 } else {
                     if (!target.fresh && target.latest != null) {
                         item { Text("暂时未收到广播", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
@@ -135,18 +155,36 @@ internal fun LiveDataScreen(target: TargetSession, scanning: Boolean = true) {
                         DeviceDetail("蓝牙地址", target.device.address)
                         DeviceDetail("厂商", target.device.manufacturer ?: "未识别")
                         DeviceDetail("传感协议", displayProtocol(target.device.protocol))
+                        if (isSm02) DeviceDetail("Data Type", displayProtocol(target.device.dataType))
                         target.device.alarmProtocol?.let { DeviceDetail("报警协议", displayProtocol(it)) }
                         DeviceDetail("已收广播", target.received.toString())
                         DeviceDetail("解析成功", target.success.toString())
                         DeviceDetail("失败或部分解析", target.failed.toString())
                         DeviceDetail("不支持", target.unsupported.toString())
                         DeviceDetail("仅广播信息", (target.received - target.success - target.failed - target.unsupported).toString())
-                        fields.values.filter { it.name !in metricIcons }.forEach {
+                        if (!isSm02) fields.values.filter { it.name !in metricIcons }.forEach {
                             DeviceDetail(it.name, it.value ?: it.status.label)
                         }
                     }
                 }
+                if (isSm02 && telemetry != null) item { Sm02Group("广播设备信息", fields, sm02DeviceFields) }
             }
+        }
+    }
+}
+
+@Composable
+private fun Sm02Group(title: String, fields: Map<String, FieldTrace>, names: List<String>) {
+    Panel {
+        Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        names.mapNotNull(fields::get).forEach { field ->
+            val assessment = field.assessment
+            val value = when {
+                field.value == null -> field.status.label
+                field.status == FieldStatus.VALID && assessment != null -> "报文值 ${field.value}"
+                else -> field.value
+            }
+            DeviceDetail(field.name, value, assessment)
         }
     }
 }
@@ -217,10 +255,15 @@ private fun MetricCard(name: String, field: FieldTrace?, modifier: Modifier) {
 }
 
 @Composable
-private fun DeviceDetail(label: String, value: String) {
+private fun DeviceDetail(label: String, value: String, note: String? = null) {
     Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, Modifier.weight(1.3f), fontWeight = FontWeight.Medium)
+        if (note == null) Text(value, Modifier.weight(1.3f), fontWeight = FontWeight.Medium)
+        else Column(Modifier.weight(1.3f)) {
+            Text(value, fontWeight = FontWeight.Medium)
+            Text(note, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

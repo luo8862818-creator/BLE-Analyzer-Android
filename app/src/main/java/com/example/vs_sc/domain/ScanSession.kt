@@ -9,6 +9,7 @@ import com.example.vs_sc.data.protocol.PacketStatus
 import com.example.vs_sc.data.protocol.ProtocolDecoder
 import com.example.vs_sc.data.protocol.ProtocolResult
 import com.example.vs_sc.data.protocol.Sc02Decoder
+import com.example.vs_sc.data.protocol.Sm02Decoder
 import com.example.vs_sc.data.protocol.manufacturers
 
 internal const val BROADCAST_TIMEOUT_MS = 10_000L
@@ -23,9 +24,23 @@ data class DiscoveredDevice(
     val protocol: Int?,
     val lastSeenElapsedMillis: Long = 0,
     val alarmProtocol: Int? = null,
+    val dataType: Int? = null,
 ) {
-    val supportsParsing: Boolean get() = type == "SC02" &&
-        (alarmProtocol in 1..2 || (manufacturer == "VS" && protocol in Sc02Decoder.definitions.keys))
+    val supportsParsing: Boolean get() = when (type) {
+        "SC02" -> alarmProtocol in 1..2 || (manufacturer == "VS" && protocol in Sc02Decoder.definitions.keys)
+        "SM02" -> manufacturer == "VS" && protocol == Sm02Decoder.PROTOCOL && dataType == Sm02Decoder.DATA_TYPE
+        else -> false
+    }
+
+    internal fun withSm02Identity(result: ProtocolResult): DiscoveredDevice {
+        if (result.manufacturers.isEmpty()) return this
+        return copy(
+            manufacturer = if (result.payload != null) "VS"
+            else result.manufacturers.firstOrNull { !it.isVs }?.identifier?.hex(),
+            protocol = result.protocol,
+            dataType = result.dataType,
+        )
+    }
 }
 
 data class CapturedPacket(
@@ -126,10 +141,15 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
         }
         val protocol = vs?.protocol ?: windows?.data?.getOrNull(2)?.unsigned() ?: previous?.protocol
         val alarmProtocol = alarm?.data?.getOrNull(2)?.unsigned() ?: previous?.alarmProtocol
-        devices[packet.address] = DiscoveredDevice(
+        val device = DiscoveredDevice(
             packet.address, type, packet.rssi, packet.receivedAtMillis,
             (previous?.receivedCount ?: 0) + 1, manufacturer, protocol, seen, alarmProtocol,
         )
+        devices[packet.address] = if (type == "SM02" && result != null) {
+            val previousSm02 = previous?.takeIf { it.type == "SM02" }
+            device.copy(manufacturer = previousSm02?.manufacturer, protocol = previousSm02?.protocol,
+                alarmProtocol = null, dataType = previousSm02?.dataType).withSm02Identity(result)
+        } else device
         discoveriesChanged = true
         if (publishDiscoveryOnPacket) publishDiscoveryIfVisible(nowElapsed)
         return result to null
@@ -218,18 +238,24 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
                     ?: previous.callbackElapsedNanos
                 currentNanos >= previousNanos
             } ?: (seen >= target.device.lastSeenElapsedMillis))
-        val telemetry = if (updateLive && result.isTelemetry) captured else
+        val usableTelemetry = result.isTelemetry &&
+            (target.device.type != "SM02" || result.status == PacketStatus.SUCCESS)
+        val telemetry = if (updateLive && usableTelemetry) captured else
             target.liveTelemetry?.takeIf { nowElapsed - it.advertisement.receivedAtElapsedMillis < BROADCAST_TIMEOUT_MS }
         val identifiedTelemetry = result.isTelemetry && result.protocol != null
-        val updatedDevice = if (!updateLive) target.device else target.device.copy(
-            rssi = packet.rssi,
-            lastSeenMillis = packet.receivedAtMillis,
-            lastSeenElapsedMillis = packet.receivedAtElapsedMillis,
-            receivedCount = target.device.receivedCount + 1,
-            manufacturer = if (identifiedTelemetry) "VS" else target.device.manufacturer,
-            protocol = if (identifiedTelemetry) result.protocol else target.device.protocol,
-            alarmProtocol = if (result.format == BroadcastFormat.ALARM) result.protocol else target.device.alarmProtocol,
-        )
+        val updatedDevice = if (!updateLive) target.device else {
+            val device = target.device.copy(
+                rssi = packet.rssi,
+                lastSeenMillis = packet.receivedAtMillis,
+                lastSeenElapsedMillis = packet.receivedAtElapsedMillis,
+                receivedCount = target.device.receivedCount + 1,
+            )
+            if (device.type == "SM02") device.withSm02Identity(result) else device.copy(
+                manufacturer = if (identifiedTelemetry) "VS" else device.manufacturer,
+                protocol = if (identifiedTelemetry) result.protocol else device.protocol,
+                alarmProtocol = if (result.format == BroadcastFormat.ALARM) result.protocol else device.alarmProtocol,
+            )
+        }
         devices[packet.address] = updatedDevice
         discoveriesChanged = true
         val updated = target.copy(

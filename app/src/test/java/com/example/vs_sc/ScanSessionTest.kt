@@ -4,6 +4,7 @@ import com.example.vs_sc.data.ble.Advertisement
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
 import com.example.vs_sc.data.protocol.PacketStatus
+import com.example.vs_sc.data.protocol.BroadcastFormat
 import com.example.vs_sc.domain.ScanSession
 import com.example.vs_sc.domain.Screen
 import org.junit.Assert.assertEquals
@@ -218,6 +219,84 @@ class ScanSessionTest {
         assertTrue(csv.contains("02 01 06"))
         assertTrue(csv.contains("AD 结构长度错误"))
         assertTrue(csv.contains("MANUFACTURER"))
+        assertFalse(csv.lineSequence().first().contains("fields_json"))
+    }
+
+    @Test
+    fun sm02DiscoveryRequiresMatchingManufacturerProtocolAndType() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("valid", 1, raw = sm02Raw()))
+        session.receive(ad("wrong-type", 2, raw = sm02Raw(0 to 4)))
+        session.receive(ad("name-only", 3, raw = shortSm02))
+        session.receive(ad("valid", 4, raw = shortSm02))
+        val devices = session.state.devices.associateBy { it.address }
+        assertEquals(setOf("valid", "wrong-type", "name-only"), devices.keys)
+        assertEquals(2L, devices.getValue("valid").receivedCount)
+        assertEquals(3, devices.getValue("valid").dataType)
+        assertEquals(4, devices.getValue("wrong-type").dataType)
+        assertEquals(listOf("valid"), devices.values.filter { it.supportsParsing }.map { it.address })
+        session.receive(ad("valid", 5, raw = sm02Raw().apply { this[11] = 0x53 }))
+        assertFalse(session.state.devices.first { it.address == "valid" }.supportsParsing)
+    }
+
+    @Test
+    fun sm02UsesAndroidAddressAndClearsExpiredTelemetryEvenWhileOtherPacketsArrive() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("sm-a", 1, raw = sm02Raw()))
+        session.receive(ad("sm-b", 2, raw = sm02Raw()))
+        session.receive(ad("sc", 3))
+        session.select("sm-a", 4)
+        session.receive(ad("sm-b", 5, raw = sm02Raw(11 to 99)))
+        session.receive(ad("sc", 6))
+        assertTrue(session.state.target!!.history.isEmpty())
+        session.receive(ad("sm-a", 7, raw = sm02Raw(11 to 70)))
+        val first = session.state.target!!.liveTelemetry!!
+        session.inspect(first.id)
+        session.receive(ad("sm-a", 8, raw = sm02Raw(11 to 90)))
+        val newest = session.state.target!!.liveTelemetry!!
+        assertEquals(BroadcastFormat.SM02_TELEMETRY, newest.result.format)
+        assertEquals("90 bpm", newest.result.fields.single { it.name == "心率" }.value)
+        assertEquals(first, session.state.target?.inspected)
+        session.receive(ad("sm-a", 9, raw = sm02Raw(0 to 4)))
+        session.receive(ad("sm-a", 10, raw = sm02Raw().copyOf(30)))
+        session.receive(ad("sm-a", 10_007, raw = shortSm02))
+        assertEquals(newest, session.state.target?.liveTelemetry)
+        session.tick(10_008)
+        val target = session.state.target!!
+        assertTrue(target.fresh)
+        assertNull(target.liveTelemetry)
+        assertEquals(2L, target.success)
+        assertEquals(1L, target.failed)
+        assertEquals(1L, target.unsupported)
+        assertEquals(5, target.history.size)
+        session.setScanning(false)
+        assertFalse(session.state.target!!.fresh)
+        session.setScanning(true)
+        assertNull(session.state.target?.liveTelemetry)
+        session.showDevices()
+        session.select("sm-b", 10_009)
+        assertEquals("sm-b", session.state.target?.device?.address)
+        assertTrue(session.state.target!!.history.isEmpty())
+        assertNull(session.state.target?.inspected)
+    }
+
+    @Test
+    fun sm02CsvRetainsDataTypeRawHexAndFieldTrace() {
+        val session = ScanSession()
+        session.setScanning(true)
+        session.receive(ad("sm", 1, raw = sm02Raw()))
+        session.select("sm", 2)
+        session.receive(ad("sm", 3, raw = sm02Raw()))
+        val output = StringWriter()
+        PacketExport.write(output, session.state.target!!.history, ExportFormat.CSV)
+        val csv = output.toString()
+        assertTrue(csv.lineSequence().first().endsWith("data_type,payload_offset,fields_json"))
+        assertTrue(csv.contains(SM02_SAMPLE))
+        assertTrue(csv.contains("\"SM02_TELEMETRY\",\"0x03\",\"14\""))
+        assertTrue(csv.contains("2380 mV"))
+        assertTrue(csv.contains("仓储模式，体征有效性待研发确认"))
     }
 
     private val shortSm02 = bytes("05 08 53 4D 30 32")

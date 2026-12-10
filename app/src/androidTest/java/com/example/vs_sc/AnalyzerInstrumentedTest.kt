@@ -5,8 +5,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -147,5 +149,78 @@ class AnalyzerInstrumentedTest {
         assertEquals(6, temperature.getInt("offset"))
         assertEquals("85 AE", temperature.getString("rawHex"))
         assertEquals("33.3 ℃", temperature.getString("value"))
+    }
+
+    @Test
+    fun sm02LiveScreenDisplaysModeSpecificValuesAndKeepsProtocolMacSeparate() {
+        val current = mutableStateOf(sm02Target())
+        show { LiveDataScreen(current.value) }
+        compose.onNodeWithText(ad.address).assertIsDisplayed()
+        val list = compose.onNode(hasScrollAction())
+        list.performScrollToNode(hasText("2380 mV"))
+        compose.onNodeWithText("2380 mV").assertIsDisplayed()
+        list.performScrollToNode(hasText("报文值 72 bpm"))
+        compose.onNodeWithText("报文值 72 bpm").assertIsDisplayed()
+        compose.onAllNodesWithText("仓储模式，体征有效性待研发确认")[0].assertExists()
+        compose.onNodeWithText("设备信息").performClick()
+        list.performScrollToNode(hasText("C4:D1:06:FF:FF:15"))
+        compose.onNodeWithText("C4:D1:06:FF:FF:15").assertIsDisplayed()
+        list.performScrollToNode(hasText("UTC+05:00"))
+        compose.onNodeWithText("UTC+05:00").assertIsDisplayed()
+        compose.onNodeWithText("实时数据").performClick()
+        compose.runOnIdle { current.value = sm02Target(mode = 0x36) }
+        list.performScrollToNode(hasText("HRV 数据质量"))
+        compose.onNodeWithText("HRV 数据质量").assertIsDisplayed()
+        compose.onNodeWithText("2380 mV").assertDoesNotExist()
+        compose.runOnIdle { current.value = current.value.copy(fresh = false, liveTelemetry = null) }
+        compose.onNodeWithText("HRV 数据质量").assertDoesNotExist()
+    }
+
+    @Test
+    fun sm02DebuggerShowsAbsoluteOffsetAndDataTypeSeparateFromDataValue() {
+        val target = sm02Target()
+        show { ProtocolDebugScreen(target, 200, {}, {}, {}) }
+        compose.onNodeWithText("SM02 传感广播（协议 0x01）").assertIsDisplayed()
+        val list = compose.onNode(hasScrollAction())
+        val deviceCode = hasText("Data[1] 固件代号", substring = true)
+        list.performScrollToNode(deviceCode)
+        compose.onNode(hasText("15") and hasAnySibling(deviceCode)).assertIsDisplayed()
+        list.performScrollToNode(hasText("38 × 10 + 2000 = 2380 mV", substring = true))
+        compose.onNodeWithText("38 × 10 + 2000 = 2380 mV", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("原始数据").performClick()
+        list.performScrollToNode(hasText("Data Type 0x03"))
+        compose.onNodeWithText("Data Type 0x03").assertIsDisplayed()
+        list.performScrollToNode(hasText("Data Value（16 字节）"))
+        compose.onNodeWithText("Data Value（16 字节）").assertIsDisplayed()
+    }
+
+    @Test
+    fun sm02JsonExportRetainsPayloadOffsetAndAssessment() {
+        val packet = sm02Target().latest!!
+        val output = StringWriter()
+        PacketExport.write(output, listOf(packet), ExportFormat.JSON)
+        val record = JSONArray(output.toString()).getJSONObject(0)
+        assertEquals(packet.advertisement.raw.hex(), record.getString("rawHex"))
+        assertEquals(3, record.getInt("dataType"))
+        assertEquals(14, record.getInt("payloadOffset"))
+        assertEquals("SM02_TELEMETRY", record.getString("broadcastFormat"))
+        val fields = record.getJSONArray("fields")
+        val heartRate = (0 until fields.length()).map(fields::getJSONObject).single { it.getString("name") == "心率" }
+        assertEquals(11, heartRate.getInt("offset"))
+        assertEquals("48", heartRate.getString("rawHex"))
+        assertEquals("72 bpm", heartRate.getString("value"))
+        assertEquals("仓储模式，体征有效性待研发确认", heartRate.getString("assessment"))
+    }
+
+    private fun sm02Target(mode: Int = 0x35): TargetSession {
+        val raw = "02 01 06 05 09 53 4D 30 32 15 FF 56 53 01 03 19 06 FF FF 15 14 35 64 43 21 48 0E 3F 6A 44 26"
+            .split(" ").map { it.toInt(16).toByte() }.toByteArray().apply { this[21] = mode.toByte() }
+        val sm02 = Advertisement(ad.address, ad.rssi, ad.receivedAtMillis, ad.receivedAtElapsedMillis, raw)
+        val result = ProtocolDecoder.decode("SM02", AdStructureParser.parse(raw))
+        val packet = CapturedPacket(1, sm02, "SM02", result)
+        return TargetSession(
+            DiscoveredDevice(ad.address, "SM02", ad.rssi, ad.receivedAtMillis, 1, "VS", 1, dataType = 3),
+            history = listOf(packet), received = 1, success = 1, fresh = true, liveTelemetry = packet,
+        )
     }
 }
