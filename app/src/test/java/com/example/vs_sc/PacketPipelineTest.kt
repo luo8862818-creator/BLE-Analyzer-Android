@@ -87,7 +87,7 @@ class PacketPipelineTest {
     }
 
     @Test
-    fun simulatedPacketLoadAt1x2x5x() = runBlocking {
+    fun mixedDevicePacketLoadAt1x2x5x() = runBlocking {
         val processStart = System.nanoTime()
         fun now() = System.nanoTime() - processStart + 1_000_000_000L
         for (multiplier in listOf(1, 2, 5)) {
@@ -107,9 +107,15 @@ class PacketPipelineTest {
             for (index in 1L..rate.toLong()) {
                 val due = started + index * interval
                 while (now() < due) LockSupport.parkNanos(due - now())
-                val packet = ad(index, now())
+                val packet = when ((index % 4).toInt()) {
+                    0 -> ad(index, now())
+                    1 -> ad(index, now(), address = "48:52:01:00:06:3E")
+                    2 -> ad(index, now(), address = "C4:D1:04:00:00:7D", raw = SM02)
+                    else -> ad(index, now(), address = "C4:D1:04:00:00:7E", raw = SM02)
+                }
                 metrics.receive(packet)
                 pipeline.offer(packet)
+                if (index % (rate / 10) == 0L) pipeline.tick { session.publishLive(now() / 1_000_000, 0, index) }
             }
             pipeline.close()
             withTimeout(5_000) { worker.join() }
@@ -128,18 +134,26 @@ class PacketPipelineTest {
             assertEquals(rate.toLong(), snapshot.statuses["SUCCESS"])
             assertEquals(0L, stats.overflow)
             assertEquals(0, stats.pending)
+            session.publishLive(now() / 1_000_000, 0, rate.toLong())
+            assertEquals(4, session.state.liveDevices.size)
+            assertEquals(2, session.state.liveDevices.count { it.key.type == "SC02" })
+            assertEquals(2, session.state.liveDevices.count { it.key.type == "SM02" })
         }
     }
 
     private fun heapUsed(): Long = Runtime.getRuntime().let { it.totalMemory() - it.freeMemory() }
 
-    private fun ad(sequence: Long, callback: Long, seen: Long = callback) = Advertisement(
-        ADDRESS, -55, 1_700_000_000_000L, seen / 1_000_000, RAW, sequence, "SC02", seen, callback,
+    private fun ad(
+        sequence: Long, callback: Long, seen: Long = callback, address: String = ADDRESS, raw: ByteArray = RAW,
+    ) = Advertisement(
+        address, -55, 1_700_000_000_000L, seen / 1_000_000, raw, sequence, null, seen, callback,
     )
 
     private companion object {
         const val ADDRESS = "48:52:01:00:06:3D"
         val RAW = "02 01 06 05 09 53 43 30 32 13 FF 56 53 02 01 01 00 06 3D A5 85 AE 90 00 10 20 10 05 00"
+            .split(' ').map { it.toInt(16).toByte() }.toByteArray()
+        val SM02 = "02 01 06 05 09 53 4D 30 32 15 FF 56 53 01 03 19 06 FF FF 15 14 36 64 42 48 42 10 52 76 4C 50"
             .split(' ').map { it.toInt(16).toByte() }.toByteArray()
     }
 }

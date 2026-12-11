@@ -36,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -60,6 +61,7 @@ fun AnalyzerApp(
     connectMqtt: (String, String, String) -> Unit,
     exportRecording: (String) -> Unit,
     exportDiagnostics: (String) -> Unit,
+    connectSm02: (String) -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val settings by model.settings.collectAsStateWithLifecycle()
@@ -112,7 +114,7 @@ fun AnalyzerApp(
                 Screen.entries.forEachIndexed { index, entry ->
                     NavigationBarItem(
                         selected = screen == entry,
-                        enabled = state.target != null || entry == Screen.DEVICES || entry == Screen.MQTT,
+                        enabled = state.target != null || entry != Screen.DEBUG,
                         onClick = {
                             if (entry != screen) {
                                 when (entry) {
@@ -150,10 +152,12 @@ fun AnalyzerApp(
                         },
                     )
                 }
-                Screen.LIVE -> state.target?.let { target ->
-                    key(target.device.address) {
-                        LiveDataScreen(target, scanning = state.scanning)
-                    }
+                Screen.LIVE -> {
+                    val streams by model.sm02Streams.collectAsStateWithLifecycle()
+                    LiveDashboard(
+                        state, streams, startScan, connectSm02, model::disconnectSm02,
+                        model::waveformSm02, model::debugDevice, model::acknowledgeLiveEvent,
+                    )
                 }
                 Screen.DEBUG -> state.target?.let { target ->
                     key(target.device.address) {
@@ -188,7 +192,8 @@ private fun AnalyzerHeader(
 ) {
     var open by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().background(HeaderBlue).statusBarsPadding().padding(horizontal = 8.dp, vertical = 3.dp),
+        Modifier.fillMaxWidth().background(Brush.horizontalGradient(listOf(Color(0xFF033776), HeaderBlue)))
+            .statusBarsPadding().padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (back != null) {

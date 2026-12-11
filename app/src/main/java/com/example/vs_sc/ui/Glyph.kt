@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
 internal enum class Mark {
     Bluetooth, Clock, Back, Chevron, More, Settings, Stop, Refresh,
     Chart, Info, Layers, Code, File, Copy, Thermometer, Drop, Battery, Run, Pulse, Gauge, Cloud,
-    Tag, Person, Heart, Lungs,
+    Tag, Person, Heart, Lungs, Bed,
 }
 
 @Composable
@@ -53,6 +53,11 @@ internal fun Glyph(
                 else drawRoundRect(tint, Offset(x, y), Size(width, height), CornerRadius(1.6f), style = stroke)
             }
             when (mark) {
+                Mark.Bed -> {
+                    path(3f, 19f, 3f, 6f, 3f, 15f, 21f, 15f, 21f, 19f)
+                    path(3f, 11f, 18f, 11f, 21f, 13f, 21f, 15f)
+                    rect(5f, 7.5f, 5f, 3.5f)
+                }
                 Mark.Bluetooth -> path(6f, 6f, 17f, 16f, 11f, 21f, 11f, 3f, 17f, 8f, 6f, 18f)
                 Mark.Clock -> { circle(12f, 12f, 9f); path(12f, 6f, 12f, 12f, 16f, 14f) }
                 Mark.Back -> { path(12f, 5f, 5f, 12f, 12f, 19f); path(5f, 12f, 20f, 12f) }

@@ -23,6 +23,13 @@ class MainActivity : ComponentActivity() {
     private val localNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         model.finishMqttConnection(it)
     }
+    private var pendingSm02Address: String? = null
+    private val bluetoothConnect = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        val address = pendingSm02Address
+        pendingSm02Address = null
+        if (allowed && address != null) model.connectSm02(address)
+        else if (!allowed) model.onGattPermissionDenied()
+    }
     private val createCsv = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) {
         model.finishExport(it, ExportFormat.CSV)
     }
@@ -38,6 +45,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingSm02Address = savedInstanceState?.getString("pendingSm02Address")
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.WHITE, android.graphics.Color.BLACK),
@@ -68,9 +76,22 @@ class MainActivity : ComponentActivity() {
                     },
                     exportRecording = { createRecording.launch(it) },
                     exportDiagnostics = { createDiagnostics.launch(it) },
+                    connectSm02 = { address ->
+                        if (Build.VERSION.SDK_INT >= 31 &&
+                            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            pendingSm02Address = address
+                            bluetoothConnect.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        } else model.connectSm02(address)
+                    },
                 )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pendingSm02Address", pendingSm02Address)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {

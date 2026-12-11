@@ -45,6 +45,7 @@ internal class ScanDiagnostics(
     private var restartReason: String? = null
     private var awaitingRecovery = false
     private var lastCallback: Long? = null
+    val lastPacketElapsedMillis: Long? get() = lastCallback
     private var waitingFirstCallback = false
     private var lastGap: Long? = null
     private var lastStop: ScanEvent? = null

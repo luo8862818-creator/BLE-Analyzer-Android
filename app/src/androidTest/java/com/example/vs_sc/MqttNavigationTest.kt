@@ -40,4 +40,13 @@ class MqttNavigationTest {
         assertEquals(changed, filter.fetchSemanticsNode().config[SemanticsProperties.ToggleableState])
         filter.performClick()
     }
+
+    @Test
+    fun opensLiveDashboardWithoutSelectingADevice() {
+        compose.onNodeWithText("实时数据").performClick()
+        compose.onNodeWithText("全部设备").assertIsDisplayed()
+        compose.onNodeWithText("暂未收到设备广播").assertIsDisplayed()
+        compose.onNodeWithText("设备").performClick()
+        compose.onNodeWithText("SC02/SM02 蓝牙设备").assertIsDisplayed()
+    }
 }

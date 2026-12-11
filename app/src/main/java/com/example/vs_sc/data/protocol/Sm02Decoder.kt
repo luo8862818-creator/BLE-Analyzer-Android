@@ -2,6 +2,7 @@ package com.example.vs_sc.data.protocol
 
 import com.example.vs_sc.data.ble.hex
 import com.example.vs_sc.data.ble.unsigned
+import kotlin.math.abs
 
 /** VS-BM03-4X V1.0.5 §2.1.1. Payload offsets include the Data Type byte. */
 internal object Sm02Decoder {
@@ -12,9 +13,9 @@ internal object Sm02Decoder {
     const val LOW_QUALITY = "BCG 信号质量低于默认门限 35，心率和呼吸率可靠性降低"
 
     private val modes = listOf("无效模式", "仓储模式", "性能模式", "省电模式")
-    private val stages = listOf("无效值", "清醒", "快速眼动", "浅睡", "深睡")
+    internal val stages = listOf(null, "清醒", "快速眼动", "浅睡", "深睡")
     private val products = listOf("圆凳", "床垫", "椅子", "方凳", "睡眠带")
-    private val presenceStates = mapOf(
+    internal val presenceStates = mapOf(
         0 to "未知", 1 to "无人在位", 2 to "人在位且较安静", 3 to "体动", 4 to "重物", 15 to "设备休眠",
     )
 
@@ -68,15 +69,13 @@ internal object Sm02Decoder {
                 val suffix = it.hex().replace(' ', ':')
                 Reading("C4:D1:$suffix", formula = "C4:D1 + $suffix")
             }
-            byte("时区", 6, "每单位 15 分钟，负值编码待研发确认") {
-                if (it >= 0x80) {
-                    Reading(null, FieldStatus.UNCONFIRMED, intermediate = "原始编码 $it")
-                } else {
-                    val minutes = it * 15
-                    val hours = (minutes / 60).toString().padStart(2, '0')
-                    val remainder = (minutes % 60).toString().padStart(2, '0')
-                    Reading("UTC+$hours:$remainder", formula = "$it × 15 = $minutes 分钟")
-                }
+            byte("时区", 6, "有符号 8 位整数，每单位 15 分钟") {
+                val signed = it.toByte().toInt()
+                val minutes = signed * 15
+                val hours = (abs(minutes) / 60).toString().padStart(2, '0')
+                val remainder = (abs(minutes) % 60).toString().padStart(2, '0')
+                val sign = if (minutes < 0) "-" else "+"
+                Reading("UTC$sign$hours:$remainder", formula = "$signed × 15 = $minutes 分钟")
             }
             byte("工作模式", 7, "bit[1:0]，bit[3] 保留") {
                 val code = it and 0b11
@@ -91,12 +90,12 @@ internal object Sm02Decoder {
                 if (code == 0) Reading(null, FieldStatus.INVALID, intermediate = "编码 $code")
                 else enumerated(code, stages.getOrNull(code))
             }
-            byte("电量", 8, "无符号字节，范围 0～100%") { bounded(it, 0..100, "%") }
+            byte("电量", 8, "无符号字节，范围 0～100%，255 无效") { bounded(it, 0..100, "%", invalid255 = true) }
             byte("产品类型", 9, "bit[7:4]") { enumerated(it shr 4, products.getOrNull(it shr 4)) }
             byte("在离位状态", 9, "bit[3:0]") { enumerated(it and 0x0F, presenceStates[it and 0x0F]) }
             byte("BCG 信号质量", 10, "范围 0～100，默认可靠性门限 $DEFAULT_QUALITY_THRESHOLD") { value ->
                 val assessment = "低于默认门限，可靠性降低".takeIf { value < DEFAULT_QUALITY_THRESHOLD }
-                bounded(value, 0..100, assessment = assessment)
+                bounded(value, 0..100, invalid255 = true, assessment = assessment)
             }
             byte("心率", 11, "范围 50～200，255 无效，结合 BCG 信号质量") {
                 bounded(it, 50..200, " bpm", invalid255 = true, assessment = signalAssessment)
@@ -117,7 +116,8 @@ internal object Sm02Decoder {
             when (mode) {
                 1 -> byte("电压", 16, "仓储模式，Data[16] 为单字节电压") {
                     val mv = it * 10 + 2000
-                    Reading("$mv mV", formula = "$it × 10 + 2000 = $mv mV")
+                    if (it == 255) Reading(null, FieldStatus.INVALID)
+                    else Reading("$mv mV", formula = "$it × 10 + 2000 = $mv mV")
                 }
                 2, 3 -> byte("HRV 数据质量", 16, "${modes[mode]}，范围 0～100，255 无效，结合在离位状态和 HRV SDNN") {
                     val assessment = hrvAssessment ?: "HRV SDNN 不可用".takeIf { raw(13) !in 3..120 }

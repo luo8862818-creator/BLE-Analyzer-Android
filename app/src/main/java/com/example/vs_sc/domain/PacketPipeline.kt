@@ -5,6 +5,7 @@ import com.example.vs_sc.data.protocol.PacketStatus
 import com.example.vs_sc.data.protocol.ProtocolResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class ParseTrace(
     val status: String,
@@ -41,6 +42,7 @@ internal class PacketPipeline(
 
     private val queue = Channel<Event>(capacity + 32)
     private val lock = Any()
+    private val tickPending = AtomicBoolean()
     private var stats = ParseQueueStats(capacity)
 
     fun queueStats(): ParseQueueStats = synchronized(lock) { stats }
@@ -50,7 +52,11 @@ internal class PacketPipeline(
     }
 
     fun tick(action: () -> Unit) {
-        queue.trySend(Event.Control(action))
+        if (!tickPending.compareAndSet(false, true)) return
+        val scheduled = queue.trySend(Event.Control {
+            try { action() } finally { tickPending.set(false) }
+        })
+        if (!scheduled.isSuccess) tickPending.set(false)
     }
 
     fun offer(ad: Advertisement, trace: ((ParseTrace) -> Unit)? = null) {

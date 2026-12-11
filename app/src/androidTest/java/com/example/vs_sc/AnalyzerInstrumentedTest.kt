@@ -8,7 +8,6 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -19,11 +18,13 @@ import com.example.vs_sc.data.ble.hex
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
 import com.example.vs_sc.data.protocol.ProtocolDecoder
-import com.example.vs_sc.data.protocol.PacketStatus
 import com.example.vs_sc.domain.CapturedPacket
 import com.example.vs_sc.domain.DiscoveredDevice
+import com.example.vs_sc.domain.AnalyzerState
+import com.example.vs_sc.domain.ScanSession
+import com.example.vs_sc.domain.Screen
 import com.example.vs_sc.domain.TargetSession
-import com.example.vs_sc.ui.LiveDataScreen
+import com.example.vs_sc.ui.LiveDashboard
 import com.example.vs_sc.ui.ProtocolDebugScreen
 import com.example.vs_sc.ui.theme.Vs_scTheme
 import org.json.JSONArray
@@ -51,14 +52,23 @@ class AnalyzerInstrumentedTest {
     )
 
     @Test
-    fun liveScreenDisplaysSelectionAndDecodedSample() {
-        show { LiveDataScreen(target) }
-        compose.onNodeWithText("设备").assertDoesNotExist()
-        compose.onNodeWithText("调试").assertDoesNotExist()
+    fun liveScreenDisplaysIndependentCardsAndFilters() {
+        val sm = sm02Target(mode = 0x36, quality = 72).latest!!.advertisement
+        val otherAddress = "C4:D1:04:00:00:7D"
+        val second = Advertisement(otherAddress, sm.rssi, sm.receivedAtMillis, sm.receivedAtElapsedMillis, sm.raw)
+        show { dashboard(live(ad, second)) }
         compose.onNodeWithText(ad.address).assertIsDisplayed()
-        compose.onNodeWithText("接收中").assertIsDisplayed()
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("33.3 ℃"))
+        compose.onNodeWithText("仅 SC02").performClick()
+        val list = compose.onNode(hasScrollAction())
+        list.performScrollToNode(hasText("33.3 ℃"))
         compose.onNodeWithText("33.3 ℃").assertIsDisplayed()
+        compose.onNodeWithText(otherAddress).assertDoesNotExist()
+        list.performScrollToNode(hasText("仅 SM02"))
+        compose.onNodeWithText("仅 SM02").performClick()
+        list.performScrollToNode(hasText("72 bpm"))
+        compose.onNodeWithText("72 bpm").assertIsDisplayed()
+        compose.onNodeWithText(otherAddress).assertIsDisplayed()
+        compose.onNodeWithText(ad.address).assertDoesNotExist()
     }
 
     @Test
@@ -73,21 +83,23 @@ class AnalyzerInstrumentedTest {
 
     @Test
     fun liveScreenClearsExpiredValues() {
-        show { LiveDataScreen(target.copy(fresh = false)) }
-        compose.onNodeWithText("暂时未收到广播").assertIsDisplayed()
+        show { dashboard(live(ad, now = 11_000)) }
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("广播超时"))
+        compose.onNodeWithText("广播超时").assertIsDisplayed()
         compose.onNodeWithText("33.3 ℃").assertDoesNotExist()
     }
 
     @Test
     fun liveScreenShowsAlarmWhileRetainingLastTelemetry() {
         val alarm = alarmPacket()
-        show { LiveDataScreen(target.copy(history = listOf(alarm), liveTelemetry = packet)) }
-        compose.onNodeWithText("接收中").assertIsDisplayed()
-        compose.onNodeWithText("报警数据广播").assertIsDisplayed()
-        compose.onNodeWithText("跌倒").assertIsDisplayed()
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("33.3 ℃"))
+        show { dashboard(live(ad, alarm.advertisement)) }
+        val list = compose.onNode(hasScrollAction())
+        list.performScrollToNode(hasText("33.3 ℃"))
         compose.onNodeWithText("33.3 ℃").assertIsDisplayed()
-        compose.onNodeWithText("未找到厂商", substring = true).assertDoesNotExist()
+        list.performScrollToNode(hasText("SC02 事件", substring = true))
+        compose.onNodeWithText("SC02 事件", substring = true).performClick()
+        list.performScrollToNode(hasText("跌倒"))
+        compose.onNodeWithText("跌倒").assertIsDisplayed()
     }
 
     @Test
@@ -154,51 +166,40 @@ class AnalyzerInstrumentedTest {
 
     @Test
     fun sm02LiveScreenDisplaysModeSpecificValuesAndKeepsProtocolMacSeparate() {
-        val current = mutableStateOf(sm02Target())
-        show { LiveDataScreen(current.value) }
+        val current = mutableStateOf(live(sm02Target().latest!!.advertisement))
+        show { dashboard(current.value) }
         compose.onNodeWithText(ad.address).assertIsDisplayed()
         val list = compose.onNode(hasScrollAction())
-        list.performScrollToNode(hasText("2380 mV"))
-        compose.onNodeWithText("2380 mV").assertIsDisplayed()
         list.performScrollToNode(hasText("72 bpm"))
         compose.onNodeWithText("72 bpm").assertIsDisplayed()
-        compose.onAllNodesWithText("仓储模式 · 体征待确认")[0].assertExists()
-        compose.onNodeWithText("设备信息").performClick()
+        list.performScrollToNode(hasText("高级信息", substring = true))
+        compose.onNodeWithText("高级信息", substring = true).performClick()
+        list.performScrollToNode(hasText("2380 mV"))
+        compose.onNodeWithText("2380 mV").assertIsDisplayed()
         list.performScrollToNode(hasText("C4:D1:06:FF:FF:15"))
         compose.onNodeWithText("C4:D1:06:FF:FF:15").assertIsDisplayed()
         list.performScrollToNode(hasText("UTC+05:00"))
         compose.onNodeWithText("UTC+05:00").assertIsDisplayed()
-        compose.onNodeWithText("实时数据").performClick()
-        compose.runOnIdle { current.value = sm02Target(mode = 0x36) }
+        compose.runOnIdle { current.value = live(sm02Target(mode = 0x36).latest!!.advertisement) }
         list.performScrollToNode(hasText("HRV 数据质量"))
         compose.onNodeWithText("HRV 数据质量").assertIsDisplayed()
         compose.onNodeWithText("2380 mV").assertDoesNotExist()
-        compose.runOnIdle { current.value = current.value.copy(fresh = false, liveTelemetry = null) }
-        compose.onNodeWithText("HRV 数据质量").assertDoesNotExist()
     }
 
     @Test
     fun sm02ShowsCurrentInvalidFieldsAndClearsThePreviousReading() {
-        val current = mutableStateOf(sm02Target(mode = 0x36, quality = 34, heartRate = 255, pressure = 254))
-        val scanning = mutableStateOf(true)
-        show { LiveDataScreen(current.value, scanning.value) }
+        val sample = sm02Target(mode = 0x36, quality = 34, heartRate = 255, pressure = 254).latest!!.advertisement
+        val current = mutableStateOf(live(sample))
+        show { dashboard(current.value) }
         val list = compose.onNode(hasScrollAction())
-        compose.onNodeWithText("数据接收正常").assertIsDisplayed()
         list.performScrollToNode(hasText("信号质量偏低（<35）"))
         compose.onNodeWithText("信号质量偏低（<35）").assertIsDisplayed()
         compose.onNodeWithText("72 bpm").assertDoesNotExist()
-        list.performScrollToNode(hasText("无血压功能"))
-        compose.onNodeWithText("无血压功能").assertIsDisplayed()
-        compose.runOnIdle {
-            val usable = sm02Target(mode = 0x36)
-            val newer = usable.latest!!.copy(id = 2, result = usable.latest!!.result.copy(status = PacketStatus.ERROR))
-            current.value = usable.copy(latestLiveBroadcast = newer)
-        }
-        list.performScrollToNode(hasText("暂无有效传感数据"))
-        compose.onNodeWithText("暂无有效传感数据").assertIsDisplayed()
-        compose.onNodeWithText("72 bpm").assertDoesNotExist()
-        compose.runOnIdle { scanning.value = false }
-        compose.onNodeWithText("监听已停止").assertIsDisplayed()
+        list.performScrollToNode(hasText("无血压功能", substring = true))
+        compose.onNodeWithText("无血压功能", substring = true).assertIsDisplayed()
+        compose.runOnIdle { current.value = live(sample, now = 11_000) }
+        list.performScrollToNode(hasText("广播超时"))
+        compose.onNodeWithText("广播超时").assertIsDisplayed()
     }
 
     @Test
@@ -253,4 +254,17 @@ class AnalyzerInstrumentedTest {
             history = listOf(packet), received = 1, success = 1, fresh = true, liveTelemetry = packet,
         )
     }
+
+    private fun live(vararg reports: Advertisement, now: Long = 100): AnalyzerState =
+        ScanSession().apply {
+            setScanning(true)
+            reports.forEach { receive(it) }
+            goTo(Screen.LIVE)
+            publishLive(now, 0, reports.size.toLong())
+        }.state
+
+    @Composable
+    private fun dashboard(state: AnalyzerState) = LiveDashboard(
+        state, emptyMap(), {}, {}, {}, { _, _ -> }, {}, { _, _ -> },
+    )
 }

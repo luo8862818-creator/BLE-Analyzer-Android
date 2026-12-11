@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 
@@ -167,4 +168,8 @@ internal fun BleScanScope.androidFilters(): List<ScanFilter> = buildList {
     deviceNames.forEach { name -> add(ScanFilter.Builder().setDeviceName(name).build()) }
     // The selected device may send telemetry or alarms without a local name in the packet.
     addressFilters.forEach { address -> add(ScanFilter.Builder().setDeviceAddress(address).build()) }
+    // SC02 alarm service data can be received without first selecting its MAC.
+    if ("SC02" in deviceNames) add(ScanFilter.Builder().setServiceData(SC02_ALARM_UUID, byteArrayOf()).build())
 }
+
+private val SC02_ALARM_UUID = ParcelUuid.fromString("00004353-0000-1000-8000-00805f9b34fb")

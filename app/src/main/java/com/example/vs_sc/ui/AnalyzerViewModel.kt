@@ -5,8 +5,10 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.vs_sc.data.ble.Advertisement
 import com.example.vs_sc.data.ble.BleScanScope
 import com.example.vs_sc.data.ble.BleScanner
+import com.example.vs_sc.data.ble.Sm02GattClient
 import com.example.vs_sc.data.history.ExportFormat
 import com.example.vs_sc.data.history.PacketExport
 import com.example.vs_sc.data.history.RawRecorder
@@ -20,7 +22,9 @@ import com.example.vs_sc.data.settings.AnalyzerSettings
 import com.example.vs_sc.data.settings.AnalyzerSettingsStore
 import com.example.vs_sc.data.settings.DeviceFilters
 import com.example.vs_sc.domain.AnalyzerState
+import com.example.vs_sc.domain.BroadcastReception
 import com.example.vs_sc.domain.CapturedPacket
+import com.example.vs_sc.domain.LiveDeviceKey
 import com.example.vs_sc.domain.PacketMetrics
 import com.example.vs_sc.domain.PacketPipeline
 import com.example.vs_sc.domain.ScanDiagnostics
@@ -43,11 +47,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 
 class AnalyzerViewModel(application: Application) : AndroidViewModel(application) {
     private class MqttRequest(val broker: MqttBroker, val username: String, val password: String)
 
     private val scanner = BleScanner(application)
+    private val sm02Gatt = Sm02GattClient(application)
+    internal val sm02Streams = sm02Gatt.state
     private val session = ScanSession(publishDiscoveryOnPacket = false)
     private val settingsStore = AnalyzerSettingsStore.get(application)
     private val savedSettings = MutableStateFlow<AnalyzerSettings?>(null)
@@ -63,6 +70,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     private var pendingMqtt: MqttRequest? = null
     private val metrics = PacketMetrics()
     private val pipeline = PacketPipeline(SystemClock::elapsedRealtimeNanos, metrics)
+    private val rawReceived = AtomicLong()
     private val recorder = RawRecorder(
         RawRecordingStore(File(application.noBackupFilesDir, "ble-recordings")),
         elapsedMillis = SystemClock::elapsedRealtime,
@@ -70,6 +78,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     internal val recordingStatus = recorder.status
     internal val savedRecordings = recorder.recordings
     private val mutableState = MutableStateFlow(session.state)
+    private val publishedLive = mutableMapOf<LiveDeviceKey, Advertisement>()
     val state = mutableState.asStateFlow()
     private val messages = Channel<String>(Channel.BUFFERED)
     val notifications = messages.receiveAsFlow()
@@ -124,14 +133,20 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.Default) {
             pipeline.run { packet, now ->
-                session.process(packet, now / 1_000_000).first
+                val result = session.process(packet, now / 1_000_000).first
+                session.finishLiveProcessing(SystemClock.elapsedRealtime())
+                result
             }
         }
         viewModelScope.launch {
             while (isActive) {
-                delay(150)
+                delay(100)
                 pipeline.tick {
                     session.tick(SystemClock.elapsedRealtime())
+                    if (session.state.screen == Screen.LIVE) {
+                        val elapsed = SystemClock.elapsedRealtime()
+                        session.publishLive(elapsed, pipeline.queueStats().overflow, rawReceived.get())
+                    }
                     publishState()
                 }
             }
@@ -178,6 +193,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         scanDiagnostics.foreground = false
         forwarder.stop()
         scanner.stop()
+        sm02Gatt.disconnectAll()
         scanDiagnostics.stopped(SystemClock.elapsedRealtime(), "后台停止扫描")
         update { setScanning(false) }
     }
@@ -193,6 +209,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         val error = scanner.start(
             scope = scope,
             onPacket = { packet ->
+                rawReceived.incrementAndGet()
                 metrics.receive(packet)
                 scanDiagnostics.packet(packet.callbackElapsedNanos / 1_000_000)
                 pipeline.offer(packet, recorder.receive(packet))
@@ -256,15 +273,12 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
             restartScan("扫描范围变更")
             return
         }
-        val target = snapshot.target?.takeIf { snapshot.screen != Screen.DEVICES && it.device.address == scope.targetAddress }
-        val lastSeen = if (target != null) {
-            maxOf(metrics.lastSeenMillis(target.device.address) ?: 0,
-                target.latest?.advertisement?.receivedAtElapsedMillis ?: target.selectedAtElapsedMillis)
-        } else {
+        val lastSeen = maxOf(
+            scanDiagnostics.lastPacketElapsedMillis ?: 0L,
             (snapshot.devices.asSequence() + snapshot.previousDevices.asSequence())
-                .filter { it.type in scope.deviceNames || it.address in scope.forwardingAddresses }
-                .maxOfOrNull { it.lastSeenElapsedMillis } ?: 0L
-        }
+                .filter { it.type in scope.deviceNames || it.address in scope.addressFilters }
+                .maxOfOrNull { it.lastSeenElapsedMillis } ?: 0L,
+        )
         scanRecovery.restartReason(now, lastSeen)?.let(::restartScan)
     }
 
@@ -327,6 +341,14 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         update { goTo(screen) }
     }
     fun showDevices() = update { showDevices() }
+    internal fun debugDevice(key: LiveDeviceKey) = update { debugDevice(key, SystemClock.elapsedRealtime()) }
+    internal fun acknowledgeLiveEvent(key: LiveDeviceKey, id: Long) = update { acknowledgeLiveEvent(key, id) }
+    internal fun connectSm02(address: String) {
+        if (state.value.liveDevices.any { it.key.type == "SM02" && it.key.address == address }) sm02Gatt.connect(address)
+    }
+    internal fun disconnectSm02(address: String) = sm02Gatt.disconnect(address)
+    internal fun waveformSm02(address: String, enabled: Boolean) = sm02Gatt.waveform(address, enabled)
+    internal fun onGattPermissionDenied() { messages.trySend("请允许附近设备权限后再连接 SM02") }
     fun inspect(id: Long?) = update { inspect(id) }
     internal fun changeDeviceFilters(change: (DeviceFilters) -> DeviceFilters) {
         changeSettings { it.copy(deviceFilters = change(it.deviceFilters)) }
@@ -521,6 +543,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             pipeline.control {
                 action(session)
+                session.publishLive(SystemClock.elapsedRealtime(), pipeline.queueStats().overflow, rawReceived.get())
                 publishState()
             }
         }
@@ -531,9 +554,14 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
         val previous = mutableState.value
         val latest = next.target?.live
         mutableState.value = next
-        if (latest != null && (next.screen == Screen.LIVE || next.screen == Screen.DEBUG) &&
-            latest.id != previous.target?.live?.id
-        ) {
+        if (next.screen == Screen.LIVE) {
+            val now = SystemClock.elapsedRealtimeNanos()
+            next.liveDevices.forEach {
+                if (it.reception == BroadcastReception.RECEIVING && publishedLive.put(it.key, it.latest) !== it.latest) {
+                    metrics.publishedToUi(it.latest, now)
+                }
+            }
+        } else if (latest != null && next.screen == Screen.DEBUG && latest.id != previous.target?.live?.id) {
             metrics.publishedToUi(latest.advertisement, SystemClock.elapsedRealtimeNanos())
         }
     }
@@ -541,6 +569,7 @@ class AnalyzerViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         forwarder.stop()
         scanner.stop()
+        sm02Gatt.close()
         mqtt.close()
         pipeline.close()
         recorder.close()

@@ -59,7 +59,7 @@ internal fun ProtocolDebugScreen(
     val packet = target.inspected
     var tab by rememberSaveable { mutableStateOf(0) }
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-        TargetHeader(target, showStatus = false, compact = true)
+        DebugTargetHeader(target)
         AnalyzerTabs(debugTabs, tab) { tab = it }
         if (target.viewingPacket != null && tab != 2) {
             Row(
@@ -174,6 +174,27 @@ internal fun ProtocolDebugScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DebugTargetHeader(target: TargetSession) {
+    val device = target.device
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            BluetoothBadge(30)
+            Column(Modifier.weight(1f)) {
+                Text(device.type, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(device.address, style = MaterialTheme.typography.bodySmall, color = muted)
+            }
+            Text("RSSI: ${if (target.fresh) "${device.rssi} dBm" else "—"}",
+                style = MaterialTheme.typography.bodySmall, color = muted)
         }
     }
 }

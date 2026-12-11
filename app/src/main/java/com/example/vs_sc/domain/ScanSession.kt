@@ -79,10 +79,14 @@ data class AnalyzerState(
     val scanning: Boolean = false,
     val scanError: String? = null,
     val historyLimit: Int = 200,
+    val liveDevices: List<LiveDevice> = emptyList(),
+    val liveStats: LiveStats = LiveStats(),
+    val liveElapsedMillis: Long = 0,
 )
 
 internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true) {
     private val devices = mutableMapOf<String, DiscoveredDevice>()
+    private val liveDevices = LiveDevices()
     private var discoveriesChanged = false
     private var discoveryStartedAt = 0L
     private var lastDiscoveryCheck = 0L
@@ -92,6 +96,7 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
         private set
 
     fun setScanning(active: Boolean, error: String? = null) {
+        if (!active) liveDevices.scanningStopped()
         state = state.copy(
             scanning = active,
             scanError = error,
@@ -107,20 +112,30 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
 
     fun process(packet: Advertisement, nowElapsed: Long): Pair<ProtocolResult?, CapturedPacket?> {
         val seen = packet.receivedAtElapsedMillis
-        val previous = devices[packet.address]
         val target = state.target
         val ad = AdStructureParser.parse(packet.raw)
-        if (target != null && packet.address == target.device.address && seen >= target.selectedAtElapsedMillis) {
-            val captured = capture(packet, target, nowElapsed, ProtocolDecoder.decode(target.device.type, ad))
-            if (publishDiscoveryOnPacket) publishDiscoveryIfVisible(nowElapsed)
-            return captured.result to captured
+        val known = devices[packet.address]
+        val type = ad.localName ?: packet.deviceName ?: known?.type ?: "SC02".takeIf {
+            ad.structures.any { structure ->
+                ProtocolDecoder.serviceFormat(structure) == BroadcastFormat.ALARM &&
+                    structure.data.size == 16 && structure.data[2].unsigned() in 1..2
+            }
         }
-
-        val type = ad.localName ?: previous?.type
+        val previous = known?.takeIf { it.type == type }
         val result = when {
             type == "SC02" || type == "SM02" -> ProtocolDecoder.decode(type, ad)
             ad.errors.isNotEmpty() -> ProtocolResult(ad, emptyList(), null, PacketStatus.ERROR, errors = ad.errors)
             else -> null
+        }
+        if ((type == "SC02" || type == "SM02") && result != null) {
+            liveDevices.accept(type, packet, result, nowElapsed)
+        }
+        if (target != null && packet.address == target.device.address && type == target.device.type &&
+            seen >= target.selectedAtElapsedMillis && result != null
+        ) {
+            val captured = capture(packet, target, nowElapsed, result)
+            if (publishDiscoveryOnPacket) publishDiscoveryIfVisible(nowElapsed)
+            return result to captured
         }
         if (previous != null && seen < previous.lastSeenElapsedMillis) return result to null
         if (type != "SC02" && type != "SM02") {
@@ -157,9 +172,23 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
 
     fun select(address: String, nowElapsed: Long) {
         if (state.screen != Screen.DEVICES) return
+        selectTarget(address, nowElapsed, Screen.LIVE)
+    }
+
+    fun debugDevice(key: LiveDeviceKey, nowElapsed: Long) {
+        if (state.target?.device?.let { liveKey(it.type, it.address) } == key) {
+            inspect(null)
+            goTo(Screen.DEBUG)
+        } else {
+            val address = devices.values.firstOrNull { liveKey(it.type, it.address) == key }?.address ?: return
+            selectTarget(address, nowElapsed, Screen.DEBUG)
+        }
+    }
+
+    private fun selectTarget(address: String, nowElapsed: Long, screen: Screen) {
         val device = devices[address] ?: return
         state = state.copy(
-            screen = Screen.LIVE,
+            screen = screen,
             target = TargetSession(device, selectedAtElapsedMillis = nowElapsed),
             lastSelectedAddress = address,
         )
@@ -175,7 +204,7 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
         if (screen == Screen.DEVICES) {
             state = state.copy(screen = screen, target = null)
             publishDevices()
-        } else if (screen == Screen.MQTT || state.target != null) {
+        } else if (screen != Screen.DEBUG || state.target != null) {
             state = state.copy(screen = screen)
             if (screen == Screen.MQTT) publishDevices()
         }
@@ -211,6 +240,25 @@ internal class ScanSession(private val publishDiscoveryOnPacket: Boolean = true)
             state = state.copy(target = target.copy(fresh = fresh, liveTelemetry = telemetry))
         }
     }
+
+    fun finishLiveProcessing(nowElapsed: Long) {
+        liveDevices.finishedProcessing(nowElapsed)
+    }
+
+    fun publishLive(nowElapsed: Long, overflow: Long, received: Long) {
+        if (state.screen != Screen.LIVE) return
+        val devices = liveDevices.snapshot(nowElapsed, state.scanning)
+        val displayElapsed = if (devices.isNotEmpty() && nowElapsed - state.liveElapsedMillis >= 500) {
+            nowElapsed
+        } else state.liveElapsedMillis
+        state = state.copy(
+            liveDevices = devices,
+            liveStats = liveDevices.stats(nowElapsed, overflow, received),
+            liveElapsedMillis = displayElapsed,
+        )
+    }
+
+    fun acknowledgeLiveEvent(key: LiveDeviceKey, id: Long) = liveDevices.acknowledge(key, id)
 
     private fun publishDiscoveryIfVisible(nowElapsed: Long) {
         if (state.screen == Screen.DEVICES || state.screen == Screen.MQTT) publishDevices(nowElapsed)

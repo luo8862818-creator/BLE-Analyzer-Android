@@ -178,7 +178,7 @@ class ProtocolDecoderTest {
         field(result, "温度", 6, "00 00", "0.0 ℃")
         field(result, "湿度", 6, "00 00", "0%")
         field(result, "电量", 8, "FB", null, FieldStatus.INVALID)
-        field(result, "活动状态", 8, "FB", "保留 / 未定义（11）")
+        field(result, "活动状态", 8, "FB", null, FieldStatus.RESERVED)
         field(result, "日活动量", 9, "FF FF", null, FieldStatus.INVALID)
         field(result, "平均活动强度", 11, "FF", null, FieldStatus.INVALID)
         field(result, "当前活动强度", 12, "80", "0")
@@ -214,7 +214,12 @@ class ProtocolDecoderTest {
             val raw = byteArrayOf(custom[8]).hex()
             field(result, "电量", 8, raw, if (code <= 10) "${code * 10}%" else null,
                 if (code <= 10) FieldStatus.VALID else FieldStatus.INVALID)
-            field(result, "活动状态", 8, raw, activities.getOrNull(code) ?: "保留 / 未定义（$code）")
+            val activityStatus = when {
+                code < activities.size -> FieldStatus.VALID
+                raw == "FF" -> FieldStatus.INVALID
+                else -> FieldStatus.RESERVED
+            }
+            field(result, "活动状态", 8, raw, activities.getOrNull(code), activityStatus)
             field(result, "温度", 6, "85 2E", "13.3 ℃")
         }
     }
@@ -353,7 +358,7 @@ class ProtocolDecoderTest {
     fun sm02NumericBoundariesDistinguishSentinelsAndOutOfRangeValues() {
         data class Bounds(val name: String, val offset: Int, val normal: IntRange, val invalid255: Boolean)
         val bounds = listOf(
-            Bounds("电量", 8, 0..100, false), Bounds("BCG 信号质量", 10, 0..100, false),
+            Bounds("电量", 8, 0..100, true), Bounds("BCG 信号质量", 10, 0..100, true),
             Bounds("心率", 11, 50..200, true), Bounds("呼吸率", 12, 0..100, true),
             Bounds("HRV SDNN", 13, 3..120, true), Bounds("收缩压", 14, 80..180, true),
             Bounds("舒张压", 15, 50..100, true), Bounds("HRV 数据质量", 16, 0..100, true),
@@ -409,7 +414,7 @@ class ProtocolDecoderTest {
             assertEquals(presence in listOf(0, 1, 5), result.fields.last().assessment != null)
             assertEquals(presence in listOf(0, 1, 5), result.fields.single { it.name == "HRV SDNN" }.assessment != null)
             field(result, "产品类型", 9, (0x90 or presence).toString(16).uppercase(), null, FieldStatus.RESERVED)
-            field(result, "时区", 6, "F0", null, FieldStatus.UNCONFIRMED)
+            field(result, "时区", 6, "F0", "UTC-04:00")
         }
         val missingQuality = decodeSm02(sm02Raw(7 to 2, 16 to 255))
         assertEquals("HRV 数据质量不可用", missingQuality.fields.single { it.name == "HRV SDNN" }.assessment)

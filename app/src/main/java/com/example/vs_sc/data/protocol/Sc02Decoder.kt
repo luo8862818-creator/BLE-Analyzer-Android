@@ -145,7 +145,7 @@ internal object Sc02Decoder {
             val humidity = low and 0x7F
             val temperature = String.format(Locale.ROOT, "%.1f", x / 10.0 + 20 * flag)
             val formula = if (flag == 1) "$x / 10.0 + 20" else "$x / 10.0"
-            Calculation("$temperature ℃".takeIf { flag == 1 || x < 200 }, "X=$x，低字节=$low，bit7=($low >> 7) & 0x01 = $flag，湿度原始值=$humidity", "$formula = $temperature ℃")
+            Calculation("$temperature ℃".takeIf { x != 255 && (flag == 1 || x < 200) }, "X=$x，低字节=$low，bit7=($low >> 7) & 0x01 = $flag，湿度原始值=$humidity", "$formula = $temperature ℃")
         }
         field("湿度", offset, 2, "低字节 bit6～bit0 为湿度，有效范围 0～100%") { bytes ->
             val low = bytes[1].unsigned()
@@ -159,7 +159,11 @@ internal object Sc02Decoder {
         }
         one("活动状态", offset + 2, "bit3～bit0 为活动状态编码") { raw ->
             val code = raw and 0x0F
-            Calculation(activities.getOrNull(code) ?: "保留 / 未定义（$code）", "data=$raw，活动编码=$code", "$raw & 0x0F = $code，查状态表")
+            Calculation(
+                activities.getOrNull(code),
+                "data=$raw，活动编码=$code", "$raw & 0x0F = $code，查状态表",
+                if (code >= activities.size && raw != 255) FieldStatus.RESERVED else FieldStatus.INVALID,
+            )
         }
         unsignedShort("日活动量", offset + 3, 65_534)
     }
