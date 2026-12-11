@@ -98,7 +98,10 @@ class PacketPipelineTest {
             val started = now()
             session.setScanning(true)
             session.receive(ad(0, started))
+            session.receive(ad(0, started, address = "C4:D1:04:00:00:7D", raw = SM02))
             session.select(ADDRESS, started / 1_000_000)
+            session.select("C4:D1:04:00:00:7D", started / 1_000_000)
+            session.goTo(com.example.vs_sc.domain.Screen.LIVE)
             val initialHeap = heapUsed()
             val worker = launch(Dispatchers.Default) {
                 pipeline.run { packet, start -> session.process(packet, start / 1_000_000).first }
@@ -135,9 +138,7 @@ class PacketPipelineTest {
             assertEquals(0L, stats.overflow)
             assertEquals(0, stats.pending)
             session.publishLive(now() / 1_000_000, 0, rate.toLong())
-            assertEquals(4, session.state.liveDevices.size)
-            assertEquals(2, session.state.liveDevices.count { it.key.type == "SC02" })
-            assertEquals(2, session.state.liveDevices.count { it.key.type == "SM02" })
+            assertEquals(setOf(ADDRESS, "C4:D1:04:00:00:7D"), session.state.liveDevices.map { it.key.address }.toSet())
         }
     }
 

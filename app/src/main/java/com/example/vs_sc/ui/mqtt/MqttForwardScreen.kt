@@ -11,8 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -75,13 +73,12 @@ internal fun MqttForwardScreen(
     publishTopic: String,
     savePublishTopic: (String) -> String?,
     settings: AnalyzerSettings? = AnalyzerSettings(broker = connection.broker?.address),
-    selectDevice: (String, String?) -> Unit,
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ForwardingDevices(devices, forwarding, selectDevice)
+        ForwardingDevices(devices, forwarding)
         BrokerSettings(forwarding.targets.addresses.isNotEmpty(), connection, connect, disconnect, settings)
         ConnectionStatus(connection)
         ForwardingControl(scanning, connection.connected, forwarding, setForwarding, publishTopic, savePublishTopic)
@@ -92,61 +89,28 @@ internal fun MqttForwardScreen(
 
 @Composable
 private fun ForwardingDevices(
-    devices: List<DiscoveredDevice>,
+    onlineDevices: List<DiscoveredDevice>,
     forwarding: MqttForwarding,
-    select: (String, String?) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    var pickingType by rememberSaveable { mutableStateOf<String?>(null) }
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = colors.primaryContainer) {
         Column(Modifier.padding(horizontal = 13.dp, vertical = 10.dp)) {
             PanelTitle(Mark.Bluetooth, "转发设备")
+            if (forwarding.targets.addresses.isEmpty()) {
+                Text("请在设备列表选择设备", style = MaterialTheme.typography.bodySmall)
+            }
             for ((type, address) in listOf("SC02" to forwarding.targets.sc02, "SM02" to forwarding.targets.sm02)) {
+                if (address == null) continue
+                val online = onlineDevices.any { it.address == address }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(type, style = MaterialTheme.typography.labelMedium)
-                        Text(address ?: "未选择", style = MaterialTheme.typography.bodyMedium)
+                        Text(address, style = MaterialTheme.typography.bodyMedium)
                     }
-                    TextButton(onClick = { pickingType = type }) {
-                        Text(if (address == null) "选择 $type" else "更换 $type")
-                    }
+                    Text(if (online) "在线" else "等待广播", style = MaterialTheme.typography.labelMedium)
                 }
-            }
-            when {
-                forwarding.targets.dual -> Text("两台设备的广播可合并发布", style = MaterialTheme.typography.bodySmall)
-                forwarding.targets.addresses.isEmpty() -> Text("请先选择设备", style = MaterialTheme.typography.bodySmall)
             }
         }
-    }
-    pickingType?.let { type ->
-        val choices = devices.filter { it.type == type }
-        val current = if (type == "SC02") forwarding.targets.sc02 else forwarding.targets.sm02
-        AlertDialog(
-            onDismissRequest = { pickingType = null },
-            title = { Text("选择 $type") },
-            text = {
-                if (choices.isEmpty()) Text("暂无可选的 $type 广播设备")
-                else LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                    items(choices, key = { it.address }) { device ->
-                        Column(Modifier.fillMaxWidth().clickable {
-                            select(type, device.address)
-                            pickingType = null
-                        }.padding(vertical = 10.dp)) {
-                            Text(device.address)
-                            val label = if (device.address == current) "当前选择" else "${device.rssi} dBm"
-                            Text(label, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { pickingType = null }) { Text("关闭") } },
-            dismissButton = {
-                if (current != null) TextButton(onClick = {
-                    select(type, null)
-                    pickingType = null
-                }) { Text("取消转发 $type") }
-            },
-        )
     }
 }
 
@@ -287,7 +251,7 @@ private fun ForwardingControl(
         !connected -> "连接服务器后可开启"
         !scanning -> "扫描已停止"
         forwarding.enabled -> "收到选中设备的新广播后发布"
-        else -> "开启后转发所选设备"
+        else -> "开启后转发所选设备。更换设备后需重新开启"
     }
     Panel {
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -362,6 +326,10 @@ private fun PublishStats(forwarding: MqttForwarding) {
             "跳过 ${forwarding.skipped} · 断线 ${forwarding.unavailable} · 繁忙 ${forwarding.busy} · 空广播 ${forwarding.invalid} · 取消 ${forwarding.stats.cancelled}",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
         )
+        if (forwarding.stats.inFlightMessages > 0) {
+            Text("已提交，等待客户端完成 ${forwarding.stats.inFlightMessages} 条",
+                style = MaterialTheme.typography.bodySmall)
+        }
         forwarding.lastAttemptAt?.let {
             Text("最近发送 ${displayTime(it)}", style = MaterialTheme.typography.bodySmall)
         }

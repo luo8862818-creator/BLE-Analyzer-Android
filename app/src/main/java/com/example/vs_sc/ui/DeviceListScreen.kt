@@ -50,15 +50,18 @@ internal fun DeviceListScreen(
     startScan: () -> Unit,
     stopScan: () -> Unit,
     select: (String) -> Unit,
+    openLive: () -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(0) }
     val devices = if (tab == 0) state.devices else state.previousDevices
     val scCount = devices.count { it.type == "SC02" }
     val smCount = devices.size - scCount
     val scanNames = filters.scanDeviceNames.joinToString(" / ")
+    val canScan = scanNames.isNotEmpty() || state.targets.isNotEmpty()
     val visible = devices.filter {
-        (if (it.type == "SC02") filters.showSc02 else filters.showSm02) &&
+        it.address in state.targets || ((if (it.type == "SC02") filters.showSc02 else filters.showSm02) &&
             (!filters.parseableOnly || it.supportsParsing)
+        )
     }
     Column(Modifier.fillMaxSize()) {
         AnalyzerTabs(deviceTabs, tab) { tab = it }
@@ -84,7 +87,7 @@ internal fun DeviceListScreen(
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            "发现 ${visible.size} 台设备",
+                            "发现 ${visible.size} 台设备 · 已选择 ${state.targets.size}/2 台",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -96,6 +99,10 @@ internal fun DeviceListScreen(
                 }
             }
         }
+        if (tab == 1) Text(
+            "已选择 ${state.targets.size}/2 台",
+            Modifier.padding(horizontal = 14.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall,
+        )
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -126,8 +133,9 @@ internal fun DeviceListScreen(
             if (visible.isEmpty()) item {
                 Panel {
                     Text(when {
-                        scanNames.isEmpty() -> "请选择要扫描的设备类型"
                         tab == 1 -> "本次会话暂无离线设备"
+                        !canScan -> "请选择要扫描的设备类型"
+                        scanNames.isEmpty() -> "正在按已选择的设备地址扫描"
                         filters.parseableOnly && devices.isNotEmpty() -> "当前筛选下没有设备"
                         state.scanning -> "正在查找附近的 $scanNames"
                         else -> "开始扫描以查找附近的 $scanNames"
@@ -135,20 +143,26 @@ internal fun DeviceListScreen(
                 }
             }
             items(visible, key = { it.address }) {
-                DeviceRow(it, it.address == state.lastSelectedAddress, tab == 1) { select(it.address) }
+                DeviceRow(it, it.address in state.targets, tab == 1) { select(it.address) }
             }
         }
         Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
-            Button(
-                onClick = { tab = 0; startScan() },
-                enabled = scanNames.isNotEmpty(),
-                modifier = Modifier.navigationBarsPadding().fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp).height(50.dp),
-                shape = RoundedCornerShape(13.dp),
+            Row(
+                Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Glyph(Mark.Refresh, size = 21.dp)
-                Text(if (state.scanning) "重新扫描" else "开始扫描", Modifier.padding(start = 8.dp),
-                    style = MaterialTheme.typography.titleMedium)
+                Button(
+                    onClick = { tab = 0; startScan() }, enabled = canScan,
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    shape = RoundedCornerShape(13.dp),
+                ) {
+                    Text(if (state.scanning) "重新扫描" else "开始扫描")
+                }
+                Button(
+                    onClick = openLive, enabled = state.targets.isNotEmpty(),
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    shape = RoundedCornerShape(13.dp),
+                ) { Text("查看实时数据") }
             }
         }
     }
@@ -178,13 +192,14 @@ internal fun BluetoothBadge(size: Int = 37) {
 private fun DeviceRow(device: DiscoveredDevice, selected: Boolean, history: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
         color = if (selected) colors.primaryContainer else colors.surface,
         border = BorderStroke(1.dp, if (selected) colors.primary else colors.outlineVariant),
         shadowElevation = if (selected) 0.dp else 1.dp,
     ) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+            Modifier.toggleable(selected, role = Role.Checkbox, onValueChange = { onClick() })
+                .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -192,15 +207,14 @@ private fun DeviceRow(device: DiscoveredDevice, selected: Boolean, history: Bool
             Column(Modifier.weight(1f)) {
                 Text(device.type, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text(device.address, style = MaterialTheme.typography.bodyMedium)
+                Text(if (history) "离线" else "在线", style = MaterialTheme.typography.labelSmall)
                 if (history) Text("曾发现于 ${displayTime(device.lastSeenMillis)}", style = MaterialTheme.typography.labelSmall)
             }
-            if (!history) {
-                Column(horizontalAlignment = Alignment.End) {
-                    Text("${device.rssi} dBm", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                    SignalBars(device.rssi)
-                }
+            Column(horizontalAlignment = Alignment.End) {
+                Text("${device.rssi} dBm", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                SignalBars(device.rssi)
             }
-            Glyph(Mark.Chevron, colors.primary, size = 19.dp)
+            Checkbox(selected, onCheckedChange = null)
         }
     }
 }

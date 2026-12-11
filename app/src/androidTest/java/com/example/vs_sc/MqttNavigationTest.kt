@@ -23,7 +23,7 @@ class MqttNavigationTest {
         compose.onNodeWithText("调试").assertIsDisplayed()
         compose.onNodeWithText("MQTT").performClick()
         compose.onNodeWithText("MQTT 数据转发").assertIsDisplayed()
-        compose.onNodeWithText("请先选择设备").assertIsDisplayed()
+        compose.onNodeWithText("请在设备列表选择设备").assertIsDisplayed()
         compose.onNodeWithText("设备").performClick()
         compose.onNodeWithText("SC02/SM02 蓝牙设备").assertIsDisplayed()
     }
@@ -44,8 +44,7 @@ class MqttNavigationTest {
     @Test
     fun opensLiveDashboardWithoutSelectingADevice() {
         compose.onNodeWithText("实时数据").performClick()
-        compose.onNodeWithText("全部设备").assertIsDisplayed()
-        compose.onNodeWithText("暂未收到设备广播").assertIsDisplayed()
+        compose.onNodeWithText("请在设备列表选择要监控的设备").assertIsDisplayed()
         compose.onNodeWithText("设备").performClick()
         compose.onNodeWithText("SC02/SM02 蓝牙设备").assertIsDisplayed()
     }

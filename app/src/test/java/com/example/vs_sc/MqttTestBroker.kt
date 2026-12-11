@@ -59,6 +59,20 @@ internal class MqttTestBroker : AutoCloseable {
             }
         }
 
+        suspend fun readApplicationPacket(): Pair<Int, ByteArray> {
+            while (true) {
+                val packet = readPacket()
+                if (packet.first != 0xC0) return packet
+                assertEquals(0, packet.second.size)
+                withContext(Dispatchers.IO) {
+                    socket.getOutputStream().apply {
+                        write(byteArrayOf(0xD0.toByte(), 0))
+                        flush()
+                    }
+                }
+            }
+        }
+
         override fun close() = socket.close()
     }
 }

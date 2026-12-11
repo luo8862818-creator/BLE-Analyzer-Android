@@ -37,35 +37,33 @@ class ScanSessionTest {
     }
 
     @Test
-    fun onlySelectedAddressIsParsedAndReSelectingClearsAllPacketState() {
+    fun selectionStaysOnDiscoveryAndReplacesOnlyTheMatchingType() {
         val session = ScanSession()
         session.setScanning(true)
         session.receive(ad("a", 1))
         session.receive(ad("b", 2))
-        session.tick(750)
-        session.select("a", 751)
-        assertEquals(Screen.LIVE, session.state.screen)
-        assertNull(session.state.target?.latest)
-        session.receive(ad("b", 752, -20))
-        session.receive(ad("a", 750))
-        assertTrue(session.state.target!!.history.isEmpty())
-        session.receive(ad("a", 753))
-        session.select("b", 754)
-        session.goTo(Screen.DEBUG)
-        session.receive(ad("b", 755, -10))
-        assertEquals("a", session.state.target?.device?.address)
-        assertEquals(listOf("a"), session.state.target?.history?.map { it.advertisement.address })
-        assertEquals(1L, session.state.target?.received)
-
+        session.receive(ad("sm", 3, raw = sm02Raw()))
+        session.select("a", 4)
+        session.select("sm", 4)
+        assertEquals(Screen.DEVICES, session.state.screen)
+        assertEquals(setOf("a", "sm"), session.state.targets.keys)
+        session.receive(ad("a", 5))
+        session.receive(ad("sm", 6, raw = sm02Raw()))
+        session.receive(ad("b", 7))
+        session.goTo(Screen.MQTT)
+        session.refreshDiscovery(8)
         session.goTo(Screen.DEVICES)
-        session.select("b", 756)
-        assertEquals("b", session.state.target?.device?.address)
-        assertNull(session.state.target?.latest)
-        session.receive(ad("a", 757))
-        session.receive(ad("b", 758, raw = bytes("02 01 06")))
+        session.select("b", 8)
+        assertEquals(setOf("b", "sm"), session.state.targets.keys)
+        assertNull(session.state.targets.getValue("b").latest)
+        assertEquals(1L, session.state.targets.getValue("sm").received)
+        session.receive(ad("b", 9, raw = bytes("02 01 06")))
         assertEquals(PacketStatus.NO_DATA, session.state.target?.latest?.result?.status)
-        assertEquals(0L, session.state.target?.failed)
-        assertTrue(session.state.target!!.latest!!.result.fields.isEmpty())
+        session.select("b", 10)
+        assertEquals(setOf("sm"), session.state.targets.keys)
+        session.debugDevice(com.example.vs_sc.domain.LiveDeviceKey("SM02", "SM"))
+        assertEquals(Screen.DEBUG, session.state.screen)
+        assertEquals("sm", session.state.target?.device?.address)
     }
 
     @Test
@@ -118,7 +116,7 @@ class ScanSessionTest {
         assertEquals(4L, target.received)
         assertEquals(listOf(6L, 4L, 5L, 3L), target.history.map { it.advertisement.receivedAtMillis })
         assertEquals(first.id, target.inspected?.id)
-        assertEquals(5L, target.latest?.advertisement?.receivedAtMillis)
+        assertEquals(6L, target.latest?.advertisement?.receivedAtMillis)
         assertNull(target.live)
         session.inspect(null)
         assertEquals(target.latest, session.state.target?.inspected)
@@ -139,11 +137,11 @@ class ScanSessionTest {
         assertEquals("23.4 ℃", telemetry.result.fields.single { it.name == "温度" }.value)
         assertNull(telemetry.result.fields.single { it.name == "压力值" }.value)
         session.receive(ad("a", 5, raw = bytes(SC02_ALARM_SAMPLE)))
-        assertEquals(telemetry, session.state.target?.liveTelemetry)
+        assertNull(session.state.target?.liveTelemetry)
     }
 
     @Test
-    fun alternatingAlarmAndBeaconKeepTelemetryUntilItsOwnTimeout() {
+    fun alternatingAlarmAndBeaconRetainOnlyTheLastValidTimestamp() {
         val session = ScanSession()
         session.setHistoryLimit(1)
         session.setScanning(true)
@@ -155,7 +153,8 @@ class ScanSessionTest {
         assertEquals(2, session.state.target?.latest?.result?.protocol)
         assertEquals(3, session.state.target?.device?.protocol)
         assertEquals(-62, session.state.target?.device?.rssi)
-        assertEquals(3L, session.state.target?.liveTelemetry?.advertisement?.receivedAtMillis)
+        assertNull(session.state.target?.liveTelemetry)
+        assertEquals(3L, session.state.target?.lastValidDataAtMillis)
         assertEquals(1, session.state.target?.history?.size)
         session.receive(ad("a", 9_999, -52, bytes(SC02_ALARM_BEACON)))
         session.receive(ad("a", 10_000, raw = bytes("05 09 53 43 30 32")))
@@ -262,7 +261,8 @@ class ScanSessionTest {
         session.receive(ad("sm-a", 9, raw = sm02Raw(0 to 4)))
         session.receive(ad("sm-a", 10, raw = sm02Raw().copyOf(30)))
         session.receive(ad("sm-a", 10_007, raw = shortSm02))
-        assertEquals(newest, session.state.target?.liveTelemetry)
+        assertNull(session.state.target?.liveTelemetry)
+        assertEquals(8L, session.state.target?.lastValidDataAtMillis)
         session.tick(10_008)
         val target = session.state.target!!
         assertTrue(target.fresh)

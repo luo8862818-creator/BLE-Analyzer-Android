@@ -50,7 +50,7 @@ internal class BleScanner(private val context: Context) {
         onFailure: (reason: String, retryable: Boolean) -> Unit,
     ): String? {
         if (activeCallback != null) return null
-        require(scope.deviceNames.isNotEmpty())
+        if (scope.isEmpty) return "请选择扫描类型或要监控的设备"
         if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
             return "此手机不支持 BLE 扫描"
         }
@@ -139,6 +139,9 @@ internal class BleScanner(private val context: Context) {
         } catch (_: IllegalStateException) {
             stop()
             return "蓝牙状态已变化，无法启动扫描。请检查蓝牙后重试"
+        } catch (_: IllegalArgumentException) {
+            stop()
+            return "扫描过滤条件无效，请检查设备地址和扫描类型"
         }
         return null
     }

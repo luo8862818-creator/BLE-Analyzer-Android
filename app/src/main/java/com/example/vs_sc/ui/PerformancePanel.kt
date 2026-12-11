@@ -131,12 +131,13 @@ private fun DiagnosticsDetails(data: AnalyzerDiagnostics) {
     }
     DiagnosisTitle("协议解析")
     DiagnosisLine("入队 ${parsing.enqueued} · 已处理 ${rx.processed} · 排队 ${parsing.pending}/${parsing.capacity} · 峰值 ${parsing.peak}")
+    DiagnosisLine("解析速率 · 近 1 秒 ${rx.processedLastSecond} 包")
     if (parsing.carriedIn > 0) DiagnosisLine("重置时已有 ${parsing.carriedIn} 条排队")
     DiagnosisLine("成功 ${rx.statuses["SUCCESS"] ?: 0} · 失败 ${(rx.statuses["ERROR"] ?: 0) + (rx.statuses["PARTIAL"] ?: 0)} · 不支持 ${rx.statuses["UNSUPPORTED"] ?: 0}")
     DiagnosisLine("迟到 ${rx.late} · 乱序 ${rx.outOfOrder} · 时间戳异常 ${rx.invalidTimestamp}")
     DiagnosisLine("溢出 ${parsing.overflow} · 队列已关闭 ${parsing.closed} · 解析异常 ${rx.statuses["EXCEPTION"] ?: 0} · 解析 ≥1 秒 ${rx.slowProcessing}")
     DiagnosisTitle("延迟（毫秒）")
-    DiagnosisLine("平均 / P50 / P95 / 最大")
+    DiagnosisLine("平均 / P50 / P95 / P99 / 最大")
     Latencies("最近 10 秒", rx.last10)
     Latencies("最近 60 秒", rx.last60)
     Latencies("本次统计会话", rx.session)
@@ -144,8 +145,10 @@ private fun DiagnosticsDetails(data: AnalyzerDiagnostics) {
     DiagnosisTitle("MQTT 转发")
     DiagnosisLine("${data.mqttConnection} · 待处理 ${mqtt.pending} · 峰值 ${mqtt.peak}")
     DiagnosisLine("尝试 ${mqtt.attempts} · 提交 ${mqtt.submitted} · 客户端完成 ${mqtt.completed} · 失败 ${mqtt.failed}")
-    DiagnosisLine("广播提交 ${mqtt.submittedBroadcasts} · 广播完成 ${mqtt.completedBroadcasts} · 双设备合并 ${mqtt.merged} 条消息")
-    DiagnosisLine("繁忙 ${mqtt.busy} · 断线 ${mqtt.unavailable} · 空广播 ${mqtt.invalid} · 已取消 ${mqtt.cancelled}")
+    DiagnosisLine("单设备 ${mqtt.single} 条消息 · 双设备合并 ${mqtt.merged} 条消息")
+    DiagnosisLine("广播提交 ${mqtt.submittedBroadcasts} · 完成 ${mqtt.completedBroadcasts} · 失败 ${mqtt.failedBroadcasts}")
+    DiagnosisLine("已提交待回调 ${mqtt.inFlightMessages} 条消息 / ${mqtt.inFlightBroadcasts} 个广播")
+    DiagnosisLine("队列溢出 ${mqtt.busy} · 断线 ${mqtt.unavailable} · 空广播 ${mqtt.invalid} · 已取消 ${mqtt.cancelled} · 编码失败 ${mqtt.encodingFailures}")
     DiagnosisLine("QoS 0 完成为客户端回调，Broker 不回执")
     for ((phase, latency) in data.mqttLatencies) Latency(phase.label, latency)
     val scan = data.scan
@@ -167,16 +170,18 @@ private fun DiagnosticsDetails(data: AnalyzerDiagnostics) {
 private fun Latencies(label: String, window: LatencyWindow) {
     DiagnosisLine(label)
     Latency("Android 投递", window.callback)
-    Latency("解析排队", window.queue)
+    Latency("BLE 回调 → 解析开始", window.queue)
     Latency("协议处理", window.parse)
-    Latency("接收到解析完成", window.total)
+    Latency("扫描结果 → 解析完成", window.total)
+    Latency("BLE 回调 → 解析完成", window.callbackToParse)
     Latency("BLE 回调 → UI 状态", window.ui)
+    Latency("BLE 回调 → 实时卡片绘制", window.draw)
 }
 
 @Composable
 private fun Latency(label: String, stats: Distribution?) {
     val values = stats?.let {
-        "${number(it.averageMs)} / ${number(it.p50Ms)} / ${number(it.p95Ms)} / ${number(it.maxMs)} · 样本 ${it.percentileSamples}"
+        "${number(it.averageMs)} / ${number(it.p50Ms)} / ${number(it.p95Ms)} / ${number(it.p99Ms)} / ${number(it.maxMs)} · 样本 ${it.percentileSamples}"
     } ?: "—"
     DiagnosisLine("$label · $values")
 }

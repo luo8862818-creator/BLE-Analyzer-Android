@@ -42,6 +42,8 @@ class Advertisement(
 ) {
     private val bytes = raw.copyOf()
     val raw: ByteArray get() = bytes.copyOf()
+    internal val observationNanos: Long
+        get() = scanTimestampNanos.takeIf { it in 1..callbackElapsedNanos } ?: callbackElapsedNanos
 }
 
 data class AdStructure(val offset: Int, val length: Int, val type: Int, val data: ByteArray) {

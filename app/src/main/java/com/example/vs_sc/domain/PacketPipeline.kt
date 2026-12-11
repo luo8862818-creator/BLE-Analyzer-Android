@@ -86,7 +86,10 @@ internal class PacketPipeline(
         queue.send(Event.Control(action))
     }
 
-    suspend fun run(parse: (Advertisement, Long) -> ProtocolResult?) {
+    suspend fun run(
+        afterParse: (Advertisement, Long) -> Unit = { _, _ -> },
+        parse: (Advertisement, Long) -> ProtocolResult?,
+    ) {
         for (event in queue) when (event) {
             is Event.Control -> event.action()
             is Event.Packet -> {
@@ -106,6 +109,7 @@ internal class PacketPipeline(
                 val end = nowNanos()
                 val status = result?.status?.name ?: PacketStatus.UNSUPPORTED.name
                 metrics.processed(event.ad, event.enqueuedAt, start, end, status)
+                afterParse(event.ad, end)
                 event.trace?.invoke(ParseTrace(status, result?.protocol, result?.format?.name, event.enqueuedAt, start, end))
             }
         }

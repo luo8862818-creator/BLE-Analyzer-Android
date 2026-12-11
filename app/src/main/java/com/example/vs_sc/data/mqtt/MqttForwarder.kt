@@ -10,12 +10,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-
-internal const val DEFAULT_MQTT_MERGE_WINDOW_MS = 100L
 private const val NANOS_PER_MS = 1_000_000L
 
 internal const val DEFAULT_MQTT_TOPIC = "VS/UPLINK/GE/BROADCAST/$MQTT_USB_MAC"
@@ -46,11 +44,11 @@ internal fun MqttPayload.Broadcast.hexSummary(): String =
 
 internal enum class MqttLatency(val label: String) {
     ENQUEUE("回调 → MQTT 入队"),
-    AGGREGATION("双设备合并等待"),
-    QUEUE("可发送 → 开始编码"),
+    AGGREGATION("人为聚合等待"),
+    QUEUE("MQTT 入队 → 开始编码"),
     ENCODE("JSON 编码"),
-    SUBMIT("publish 调用"),
-    COMPLETE("提交 → 客户端回调"),
+    SUBMIT("回调 → Publish 调用"),
+    COMPLETE("回调 → 客户端完成"),
 }
 
 internal data class MqttTargets(val sc02: String? = null, val sm02: String? = null) {
@@ -71,9 +69,14 @@ internal data class MqttPublishStats(
     val peak: Int = 0,
     val submittedBroadcasts: Long = 0,
     val completedBroadcasts: Long = 0,
+    val failedBroadcasts: Long = 0,
+    val encodingFailures: Long = 0,
+    val inFlightMessages: Int = 0,
+    val inFlightBroadcasts: Int = 0,
     val merged: Long = 0,
 ) {
     val skipped get() = busy + unavailable + invalid + cancelled
+    val single get() = submitted - merged
 }
 
 internal data class MqttForwarding(
@@ -99,7 +102,10 @@ internal class MqttForwarder(
     savedTopic: String? = null,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val publish: (String, ByteArray, MqttConnection, (String?) -> Unit) -> Boolean = mqtt::publish,
+    private val encode: (List<MqttPayload.Broadcast>) -> String = MqttPayload::encode,
     private val elapsedNanos: (() -> Long)? = null,
+    private val completionTimeoutMs: Long = 5_000,
+    private val queueCapacity: Int = 1_024,
     private val elapsedMillis: () -> Long,
 ) {
     private class Work(
@@ -115,7 +121,7 @@ internal class MqttForwarder(
     private class Publication(
         val works: List<Work>,
         val record: PublishRecord,
-        val startedAt: Long,
+        val submittedAt: Long,
     ) {
         val first get() = works.first()
         var returned = false
@@ -123,9 +129,9 @@ internal class MqttForwarder(
         var callbackError: String? = null
     }
 
-    private data class Batch(val works: List<Work>, val readyAt: Long)
-
     private val lock = Any()
+    // Only session changes and the client handoff use this gate. BLE offers use lock alone.
+    private val submission = Any()
     private val forwarding = MutableStateFlow(MqttForwarding())
     val state = forwarding.asStateFlow()
     private val publishTopic = MutableStateFlow(savedTopic?.takeIf { topicError(it) == null } ?: DEFAULT_MQTT_TOPIC)
@@ -135,7 +141,7 @@ internal class MqttForwarder(
     private var activation = 0L
     private var deviceNames = emptyMap<String, String>()
     private val pending = mutableSetOf<Work>()
-    private val waiting = ArrayDeque<Work>(MAX_PENDING_PUBLISHES)
+    private val waiting = ArrayDeque<Work>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val inFlight = mutableSetOf<Publication>()
     private val latencies = MqttLatency.entries.associateWith { ArrayDeque<Long>(1024) }
@@ -143,6 +149,18 @@ internal class MqttForwarder(
 
     init {
         scope.launch(dispatcher) { drain() }
+        scope.launch(dispatcher) {
+            while (true) {
+                delay(minOf(250, completionTimeoutMs))
+                val stalled = synchronized(lock) {
+                    val now = nowNanos()
+                    val expired = inFlight.filter { it.returned && now - it.submittedAt >= completionTimeoutMs * NANOS_PER_MS }
+                    expired.forEach { finish(it, "等待 MQTT 客户端完成超时，发送结果未知") }
+                    expired.firstOrNull()?.first?.connection
+                }
+                if (stalled != null) mqtt.recoverStalledPublish(stalled)
+            }
+        }
         scope.launch {
             mqtt.state.collect {
                 synchronized(lock) {
@@ -156,12 +174,15 @@ internal class MqttForwarder(
         }
     }
 
-    fun select(targets: MqttTargets) = synchronized(lock) {
-        if (targets == forwarding.value.targets) return@synchronized
-        stopLocked()
-        selection++
-        deviceNames = targets.addresses.associateWith(MqttPayload::deviceNameHex)
-        forwarding.value = MqttForwarding(targets)
+    fun select(targets: MqttTargets) = synchronized(submission) {
+        synchronized(lock) {
+            if (targets != forwarding.value.targets) {
+                stopLocked()
+                selection++
+                deviceNames = targets.addresses.associateWith(MqttPayload::deviceNameHex)
+                forwarding.value = MqttForwarding(targets)
+            }
+        }
     }
 
     fun setTopic(input: String): String? {
@@ -171,18 +192,17 @@ internal class MqttForwarder(
         return error
     }
 
-    fun setEnabled(enabled: Boolean, targets: MqttTargets): Unit = synchronized(lock) {
-        val current = forwarding.value
-        val connection = mqtt.state.value
-        if (!enabled) {
-            stopLocked()
-        } else if (targets.addresses.isNotEmpty() && current.targets == targets && connection.connected && enabledSince == null) {
-            enabledSince = nowNanos()
-            forwarding.value = current.copy(enabled = true)
+    fun setEnabled(enabled: Boolean, targets: MqttTargets) {
+        if (!enabled) stop() else synchronized(lock) {
+            val current = forwarding.value
+            if (targets.addresses.isNotEmpty() && current.targets == targets && mqtt.state.value.connected && enabledSince == null) {
+                enabledSince = nowNanos()
+                forwarding.value = current.copy(enabled = true)
+            }
         }
     }
 
-    fun stop(): Unit = synchronized(lock) { stopLocked() }
+    fun stop(): Unit = synchronized(submission) { synchronized(lock) { stopLocked() } }
 
     private fun stopLocked() {
         enabledSince = null
@@ -195,14 +215,14 @@ internal class MqttForwarder(
     fun offer(ad: Advertisement): Unit = synchronized(lock) {
         val startedAt = enabledSince ?: return
         val name = deviceNames[ad.address] ?: return
-        val receivedAt = ad.scanTimestampNanos.takeIf { it in 1..ad.callbackElapsedNanos } ?: ad.callbackElapsedNanos
+        val receivedAt = ad.observationNanos
         if (receivedAt < startedAt) return
         val connection = mqtt.state.value
         if (!connection.connected || receivedAt < (connection.connectedAtElapsedNanos ?: 0)) {
             count(selection) { copy(unavailable = unavailable + 1) }
             return
         }
-        if (pending.size >= MAX_PENDING_PUBLISHES) {
+        if (pending.size >= queueCapacity) {
             count(selection) { copy(busy = busy + 1) }
             return
         }
@@ -222,48 +242,26 @@ internal class MqttForwarder(
 
     private suspend fun drain() {
         while (true) {
-            var waitNanos: Long? = null
             val batch = synchronized(lock) {
                 discardDisconnected()
-                val first = waiting.firstOrNull() ?: return@synchronized null
-                if (!forwarding.value.targets.dual) {
-                    return@synchronized Batch(listOf(waiting.removeFirst()), first.enqueuedAt)
-                }
-                val deadline = first.ad.callbackElapsedNanos + DEFAULT_MQTT_MERGE_WINDOW_MS * NANOS_PER_MS
+                val first = waiting.removeFirstOrNull() ?: return@synchronized null
                 val partnerIndex = waiting.indexOfFirst {
-                    it.ad.address != first.ad.address && it.topic == first.topic &&
-                        it.ad.callbackElapsedNanos in first.ad.callbackElapsedNanos..deadline
+                    it.ad.address != first.ad.address && it.topic == first.topic && it.connection === first.connection
                 }
-                if (partnerIndex >= 0) {
-                    val partner = waiting.removeAt(partnerIndex)
-                    Batch(listOf(waiting.removeFirst(), partner), maxOf(first.enqueuedAt, partner.enqueuedAt))
-                } else {
-                    val remaining = deadline - nowNanos()
-                    if (remaining > 0) {
-                        waitNanos = remaining
-                        null
-                    } else {
-                        Batch(listOf(waiting.removeFirst()), maxOf(first.enqueuedAt, deadline))
-                    }
-                }
+                if (partnerIndex < 0) listOf(first) else listOf(first, waiting.removeAt(partnerIndex))
             }
-            val timeoutNanos = waitNanos
-            when {
-                batch != null -> send(batch)
-                timeoutNanos != null -> withTimeoutOrNull((timeoutNanos + NANOS_PER_MS - 1) / NANOS_PER_MS) { wake.receive() }
-                else -> wake.receive()
-            }
+            if (batch == null) wake.receive() else send(batch)
         }
     }
 
-    private fun send(batch: Batch) {
+    private fun send(batch: List<Work>) {
         val started = nowNanos()
         val valid = mutableListOf<Work>()
         val broadcasts = mutableListOf<MqttPayload.Broadcast>()
         val payload: ByteArray
         val json: String
         try {
-            for (work in batch.works) {
+            for (work in batch) {
                 val raw = work.ad.raw
                 val length = raw.advertisementLength()
                 if (length == 0) {
@@ -274,18 +272,28 @@ internal class MqttForwarder(
                 }
             }
             if (valid.isEmpty()) return
-            json = MqttPayload.encode(broadcasts)
+            json = encode(broadcasts)
             payload = json.toByteArray(Charsets.UTF_8)
         } catch (error: CancellationException) {
-            synchronized(lock) { batch.works.forEach { skip(it) { copy(cancelled = cancelled + 1) } } }
+            synchronized(lock) { batch.forEach { skip(it) { copy(cancelled = cancelled + 1) } } }
             throw error
         } catch (error: Exception) {
             synchronized(lock) {
-                batch.works.forEach { skip(it) { copy(failed = failed + 1) } }
-                failure(batch.works.first().selection, error.message ?: "MQTT 广播编码失败")
+                batch.forEach { skip(it) { copy(encodingFailures = encodingFailures + 1) } }
+                failure(batch.first().selection, error.message ?: "MQTT 广播编码失败")
             }
             return
         }
+        synchronized(submission) { submit(valid, broadcasts, json, payload, started) }
+    }
+
+    private fun submit(
+        valid: List<Work>,
+        broadcasts: List<MqttPayload.Broadcast>,
+        json: String,
+        payload: ByteArray,
+        started: Long,
+    ) {
         val first = valid.first()
         val publication = synchronized(lock) {
             if (first.activation != activation) {
@@ -298,8 +306,9 @@ internal class MqttForwarder(
             }
             val submitting = nowNanos()
             for (work in valid) {
-                if (forwarding.value.targets.dual) sample(MqttLatency.AGGREGATION, batch.readyAt - work.enqueuedAt)
-                sample(MqttLatency.QUEUE, started - maxOf(batch.readyAt, work.enqueuedAt))
+                sample(MqttLatency.AGGREGATION, 0)
+                sample(MqttLatency.QUEUE, started - work.enqueuedAt)
+                sample(MqttLatency.SUBMIT, submitting - work.ad.callbackElapsedNanos)
             }
             sample(MqttLatency.ENCODE, submitting - started)
             val time = System.currentTimeMillis()
@@ -330,16 +339,15 @@ internal class MqttForwarder(
             rejection = error.message ?: rejection
             false
         }
-        val ended = nowNanos()
         synchronized(lock) {
-            sample(MqttLatency.SUBMIT, ended - publication.startedAt)
             publication.returned = true
             if (accepted) count(first.selection) {
                 copy(submitted = submitted + 1, submittedBroadcasts = submittedBroadcasts + valid.size,
-                    merged = merged + if (valid.size == 2) 1 else 0)
+                    merged = merged + if (valid.size == 2) 1 else 0,
+                    inFlightMessages = inFlightMessages + 1, inFlightBroadcasts = inFlightBroadcasts + valid.size)
             }
             when {
-                !accepted -> finish(publication, rejection)
+                !accepted -> finish(publication, rejection, accepted = false)
                 publication.callbackAt != null -> finish(publication, publication.callbackError)
                 first.connection !== mqtt.state.value -> finish(publication, "连接已断开，客户端未报告发布完成")
             }
@@ -350,6 +358,7 @@ internal class MqttForwarder(
 
     private fun discardDisconnected() {
         val connection = mqtt.state.value
+        if (waiting.firstOrNull()?.connection === connection) return
         val iterator = waiting.iterator()
         while (iterator.hasNext()) {
             val work = iterator.next()
@@ -389,14 +398,19 @@ internal class MqttForwarder(
         if (selection == selected) forwarding.value = forwarding.value.copy(lastFailure = reason)
     }
 
-    private fun finish(publication: Publication, reason: String?) {
+    private fun finish(publication: Publication, reason: String?, accepted: Boolean = true) {
         if (!inFlight.remove(publication)) return
         val selected = publication.first.selection
         publication.works.forEach(::release)
-        publication.callbackAt?.let { sample(MqttLatency.COMPLETE, it - publication.startedAt) }
+        publication.callbackAt?.let { at ->
+            publication.works.forEach { sample(MqttLatency.COMPLETE, at - it.ad.callbackElapsedNanos) }
+        }
+        if (accepted) count(selected) {
+            copy(inFlightMessages = inFlightMessages - 1, inFlightBroadcasts = inFlightBroadcasts - publication.works.size)
+        }
         count(selected) {
             if (reason == null) copy(completed = completed + 1, completedBroadcasts = completedBroadcasts + publication.works.size)
-            else copy(failed = failed + 1)
+            else copy(failed = failed + 1, failedBroadcasts = failedBroadcasts + publication.works.size)
         }
         if (selection != selected) return
         val current = forwarding.value
@@ -408,7 +422,6 @@ internal class MqttForwarder(
     }
 
     private companion object {
-        const val MAX_PENDING_PUBLISHES = 64
         const val MAX_RECORDS = 30
     }
 }

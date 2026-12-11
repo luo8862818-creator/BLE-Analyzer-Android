@@ -102,7 +102,7 @@ fun AnalyzerApp(
                 },
                 back = if (screen == Screen.DEVICES) null else back,
                 scanAction = if (state.scanning) model::stopScan else startScan,
-                scanActionEnabled = state.scanning || filters.scanDeviceNames.isNotEmpty(),
+                scanActionEnabled = state.scanning || filters.scanDeviceNames.isNotEmpty() || state.targets.isNotEmpty(),
                 scanning = state.scanning,
                 retry = if (screen != Screen.DEVICES && state.scanning) model::retryScan else null,
             )
@@ -146,17 +146,15 @@ fun AnalyzerApp(
                         changeFilters = model::changeDeviceFilters,
                         startScan = if (state.scanning) model::rescanDiscovery else startScan,
                         stopScan = model::stopScan,
-                        select = {
-                            model.select(it)
-                            if (!state.scanning) startScan()
-                        },
+                        select = model::select,
+                        openLive = { model.goTo(Screen.LIVE) },
                     )
                 }
                 Screen.LIVE -> {
                     val streams by model.sm02Streams.collectAsStateWithLifecycle()
                     LiveDashboard(
                         state, streams, startScan, connectSm02, model::disconnectSm02,
-                        model::waveformSm02, model::debugDevice, model::acknowledgeLiveEvent,
+                        model::waveformSm02, model::debugDevice, model::acknowledgeLiveEvent, model::liveCardDrawn,
                     )
                 }
                 Screen.DEBUG -> state.target?.let { target ->
@@ -173,7 +171,7 @@ fun AnalyzerApp(
                     MqttForwardScreen(
                         state.devices, connection, connectMqtt, model::disconnectMqtt,
                         state.scanning, forwarding, model::setMqttForwarding,
-                        topic, model::saveMqttPublishTopic, settings, model::selectMqttDevice,
+                        topic, model::saveMqttPublishTopic, settings,
                     )
                 }
             }

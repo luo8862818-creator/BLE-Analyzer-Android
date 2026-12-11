@@ -90,12 +90,11 @@ class AnalyzerInstrumentedTest {
     }
 
     @Test
-    fun liveScreenShowsAlarmWhileRetainingLastTelemetry() {
+    fun liveScreenShowsAlarmAndClearsEarlierTelemetry() {
         val alarm = alarmPacket()
         show { dashboard(live(ad, alarm.advertisement)) }
         val list = compose.onNode(hasScrollAction())
-        list.performScrollToNode(hasText("33.3 ℃"))
-        compose.onNodeWithText("33.3 ℃").assertIsDisplayed()
+        compose.onNodeWithText("33.3 ℃").assertDoesNotExist()
         list.performScrollToNode(hasText("SC02 事件", substring = true))
         compose.onNodeWithText("SC02 事件", substring = true).performClick()
         list.performScrollToNode(hasText("跌倒"))
@@ -258,8 +257,12 @@ class AnalyzerInstrumentedTest {
     private fun live(vararg reports: Advertisement, now: Long = 100): AnalyzerState =
         ScanSession().apply {
             setScanning(true)
-            reports.forEach { receive(it) }
+            reports.distinctBy { it.address }.forEach {
+                receive(it)
+                select(it.address, it.receivedAtElapsedMillis)
+            }
             goTo(Screen.LIVE)
+            reports.forEach { receive(it) }
             publishLive(now, 0, reports.size.toLong())
         }.state
 

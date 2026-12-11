@@ -43,11 +43,11 @@ class MqttScreenTest {
             Vs_scTheme {
                 MqttForwardScreen(
                     emptyList(), MqttConnection(null), { _, _, _ -> error("No device") }, {},
-                    false, MqttForwarding(), {}, DEFAULT_MQTT_TOPIC, { error("No edit") }, selectDevice = { _, _ -> },
+                    false, MqttForwarding(), {}, DEFAULT_MQTT_TOPIC, { error("No edit") },
                 )
             }
         }
-        compose.onNodeWithText("请先选择设备").assertIsDisplayed()
+        compose.onNodeWithText("请在设备列表选择设备").assertIsDisplayed()
         compose.onNodeWithText("连接服务器").assertIsNotEnabled()
         compose.onNodeWithContentDescription("自动转发广播数据").assertIsNotEnabled()
     }
@@ -60,7 +60,7 @@ class MqttScreenTest {
                 MqttForwardScreen(
                     listOf(device), MqttConnection(null), { _, _, _ -> error("Invalid address") }, {},
                     true, MqttForwarding(MqttTargets(sc02 = device.address)), {}, DEFAULT_MQTT_TOPIC, { error("No edit") },
-                    selectDevice = { _, _ -> },
+
                 )
             }
         }
@@ -77,7 +77,7 @@ class MqttScreenTest {
             Vs_scTheme {
                 MqttForwardScreen(
                     emptyList(), saved, { _, _, _ -> }, {}, false, MqttForwarding(), {}, DEFAULT_MQTT_TOPIC, { error("No edit") },
-                    selectDevice = { _, _ -> },
+
                 )
             }
         }
@@ -95,7 +95,7 @@ class MqttScreenTest {
                 MqttForwardScreen(
                     listOf(device), connection, { _, _, _ -> }, {}, true,
                     MqttForwarding(MqttTargets(sc02 = device.address), enabled = true), {}, topic, { topic = it; null },
-                    selectDevice = { _, _ -> },
+
                 )
             }
         }
@@ -113,29 +113,24 @@ class MqttScreenTest {
     }
 
     @Test
-    fun selectsBothTypesByAddressAndKeepsTheNewSessionOff() {
+    fun displaysOnlyPreviouslySelectedAddresses() {
         val sc02 = DiscoveredDevice("48:52:01:00:06:3D", "SC02", -56, 0, 1, null, null)
         val sm02 = DiscoveredDevice("C4:D1:04:00:00:7D", "SM02", -65, 0, 1, null, null)
         val other = sm02.copy(address = "C4:D1:04:00:00:7E", rssi = -82)
         val connection = MqttConnection(MqttBroker.parse("127.0.0.1"), MqttStatus.CONNECTED)
         compose.setContent {
             Vs_scTheme {
-                var forwarding by remember { mutableStateOf(MqttForwarding(MqttTargets(sc02 = sc02.address), enabled = true)) }
                 MqttForwardScreen(
-                    listOf(sc02, sm02, other), connection, { _, _, _ -> }, {}, true, forwarding, {},
-                    DEFAULT_MQTT_TOPIC, { null }, selectDevice = { type, address ->
-                        check(type == "SM02")
-                        forwarding = MqttForwarding(forwarding.targets.copy(sm02 = address))
-                    },
+                    listOf(sc02, other), connection, { _, _, _ -> }, {}, true,
+                    MqttForwarding(MqttTargets(sc02 = sc02.address, sm02 = sm02.address)), {},
+                    DEFAULT_MQTT_TOPIC, { null },
                 )
             }
         }
-        compose.onNodeWithText("选择 SM02").performClick()
-        compose.onNodeWithText(sc02.address, useUnmergedTree = true).assertExists()
-        compose.onNodeWithText(sm02.address).performClick()
         compose.onNodeWithText(sc02.address).assertIsDisplayed()
         compose.onNodeWithText(sm02.address).assertIsDisplayed()
         compose.onNodeWithText(other.address).assertDoesNotExist()
+        compose.onNodeWithText("等待广播").assertIsDisplayed()
         val enable = hasContentDescription("自动转发广播数据")
         compose.onNode(hasScrollAction()).performScrollToNode(enable)
         compose.onNode(enable).assertIsEnabled().assertIsOff()

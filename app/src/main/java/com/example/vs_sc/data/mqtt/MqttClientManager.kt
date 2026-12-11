@@ -97,6 +97,16 @@ internal class MqttClientManager(
 
     fun close() = release(sendDisconnect = true)
 
+    fun recoverStalledPublish(expected: MqttConnection) {
+        scope.launch {
+            val broker = expected.broker ?: return@launch
+            if (state.value !== expected || options == null) return@launch
+            releaseClient()
+            connection.value = state.value.copy(disconnectedAt = System.currentTimeMillis())
+            scheduleRetry(broker, SocketTimeoutException())
+        }
+    }
+
     fun publish(topic: String, payload: ByteArray, expected: MqttConnection, completed: (String?) -> Unit): Boolean {
         val current = client ?: return false
         if (state.value !== expected || !expected.connected || !current.isConnected) return false

@@ -3,6 +3,8 @@ package com.example.vs_sc
 import com.example.vs_sc.data.ble.Advertisement
 import com.example.vs_sc.data.ble.advertisementLength
 import com.example.vs_sc.data.ble.compactHex
+import com.example.vs_sc.data.history.RawRecorder
+import com.example.vs_sc.data.history.RawRecordingStore
 import com.example.vs_sc.data.mqtt.MqttBroker
 import com.example.vs_sc.data.mqtt.MqttClientManager
 import com.example.vs_sc.data.mqtt.MqttConnection
@@ -16,6 +18,7 @@ import com.example.vs_sc.domain.Screen
 import com.example.vs_sc.domain.PacketMetrics
 import com.example.vs_sc.domain.PacketPipeline
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,13 +35,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import java.io.DataInputStream
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 import java.util.concurrent.locks.LockSupport
 
 class MqttForwarderTest {
+    @get:Rule val temp = TemporaryFolder()
     @Test
     fun payloadMatchesSingleDeviceGatewaySchemaAndRemovesOnlyAndroidPadding() {
         val advertisement = ad(FIRST, 1_000)
@@ -113,7 +121,7 @@ class MqttForwarderTest {
                     scan.showDevices()
                     assertEquals(FIRST, scan.state.target?.device?.address)
                     scan.select(SECOND, now)
-                    assertEquals(Screen.LIVE, scan.state.screen)
+                    assertEquals(Screen.DEVICES, scan.state.screen)
                     forward.select(MqttTargets(sc02 = SECOND))
                     now++
                     assertNull(scan.receive(ad(FIRST, now)))
@@ -206,7 +214,7 @@ class MqttForwarderTest {
             val gate = CountDownLatch(1)
             executor.executor.execute { gate.await() }
             val forward = MqttForwarder(owner, mqtt, dispatcher = executor,
-                publish = { _, _, _, _ -> false }, elapsedMillis = { 1_000L })
+                publish = { _, _, _, _ -> false }, queueCapacity = 64, elapsedMillis = { 1_000L })
             try {
                 mqtt.connect(endpoint, "", "")
                 broker.accept().use { peer ->
@@ -247,85 +255,112 @@ class MqttForwarderTest {
     }
 
     @Test
-    fun forwardsSm02AloneAndPairsBroadcastsOnceWithoutDroppingRepeatedInputs() = runBlocking {
-        withForwarder { forward, _, peer, now ->
-            val sm02 = MqttTargets(sm02 = SM02)
-            val dual = MqttTargets(sc02 = FIRST, sm02 = SM02)
-            forward.select(sm02)
-            forward.setEnabled(true, sm02)
-            val rawSm02 = sm02Ad(SM02, now(), -73, invalid = true)
-            forward.offer(ad(FIRST, now()))
-            forward.offer(rawSm02)
-            val one = peer.readPublish().second.gatewayDevices().single()
-            assertEquals(rawSm02.raw.compactHex(rawSm02.raw.advertisementLength()), one.get("adv").asString)
-            assertEquals(setOf("mac", "rssi", "adv", "blename"), one.keySet())
-            assertEquals(MqttPayload.deviceNameHex(SM02), one.get("blename").asString)
-            assertEquals(SM02.lowercase(), one.get("mac").asString)
+    fun forwardsSinglesImmediatelyAndPairsOnlyReadyBroadcasts() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
+            withForwarder(dispatcher = worker) { forward, _, peer, now ->
+                val dual = MqttTargets(sc02 = FIRST, sm02 = SM02)
+                forward.select(dual)
+                forward.setEnabled(true, dual)
+                val rawSm02 = sm02Ad(SM02, now(), -73, invalid = true)
+                forward.offer(ad(SECOND, now(), -90))
+                forward.offer(rawSm02)
+                val one = peer.readPublish().second.gatewayDevices().single()
+                assertEquals(rawSm02.raw.compactHex(rawSm02.raw.advertisementLength()), one.get("adv").asString)
+                assertEquals(MqttPayload.deviceNameHex(SM02), one.get("blename").asString)
+                assertEquals(SM02.lowercase(), one.get("mac").asString)
+                forward.offer(ad(FIRST, now(), -40))
+                assertEquals("-40", peer.readPublish().second.gatewayDevices().single().get("rssi").asString)
 
-            forward.select(dual)
-            forward.setEnabled(true, dual)
-            val at = now()
-            forward.offer(ad(SECOND, at, -90))
-            forward.offer(sm02Ad(OTHER_SM02, at, -91))
-            forward.offer(ad(FIRST, at, -41))
-            forward.offer(ad(FIRST, at, -42))
-            forward.offer(sm02Ad(SM02, at, -71))
-            forward.offer(sm02Ad(SM02, at, -72))
-            forward.offer(ad(FIRST, at, -43))
-            val paired = List(2) { peer.readPublish() }
-            for ((index, result) in paired.withIndex()) {
-                assertEquals("VS/UPLINK/GE/BROADCAST/4851FFFFFF01", result.first)
-                assertEquals(listOf(FIRST.lowercase(), SM02.lowercase()),
-                    result.second.gatewayDevices().map { it.get("mac").asString })
-                assertEquals(listOf((-41 - index).toString(), (-71 - index).toString()),
-                    result.second.gatewayDevices().map { it.get("rssi").asString })
+                val gate = CountDownLatch(1)
+                worker.executor.execute { gate.await(5, TimeUnit.SECONDS) }
+                try {
+                    val at = now()
+                    forward.offer(ad(FIRST, at, -41))
+                    forward.offer(ad(FIRST, at, -42))
+                    forward.offer(sm02Ad(SM02, at, -71))
+                    forward.offer(sm02Ad(SM02, at, -72))
+                    forward.offer(ad(FIRST, at, -43))
+                } finally {
+                    gate.countDown()
+                }
+                repeat(2) { index ->
+                    val (topic, json) = peer.readPublish()
+                    assertEquals("VS/UPLINK/GE/BROADCAST/4851FFFFFF01", topic)
+                    assertEquals(listOf(FIRST.lowercase(), SM02.lowercase()),
+                        json.gatewayDevices().map { it.get("mac").asString })
+                    assertEquals(listOf((-41 - index).toString(), (-71 - index).toString()),
+                        json.gatewayDevices().map { it.get("rssi").asString })
+                }
+                assertEquals("-43", peer.readPublish().second.gatewayDevices().single().get("rssi").asString)
+                withTimeout(5_000) { forward.state.first { it.stats.completedBroadcasts == 7L } }
+                assertEquals(2L, forward.state.value.stats.merged)
+                assertEquals(3L, forward.state.value.stats.single)
+                assertEquals(0.0, forward.latencySnapshot().getValue(MqttLatency.AGGREGATION)!!.maxMs, 0.0)
+                peer.assertNoPublish()
             }
-            assertEquals("-43", peer.readPublish().second.gatewayDevices().single().get("rssi").asString)
-            // The preceding SC02 packet already timed out. A later SM02 must be sent by itself.
-            forward.offer(sm02Ad(SM02, now(), -74))
-            assertEquals("-74", peer.readPublish().second.gatewayDevices().single().get("rssi").asString)
-            withTimeout(5_000) { forward.state.first { it.stats.completedBroadcasts == 6L } }
-            assertEquals(2L, forward.state.value.stats.merged)
-            assertEquals(0, forward.state.value.stats.pending)
-            assertTrue(forward.latencySnapshot().getValue(MqttLatency.AGGREGATION)!!.maxMs in 0.0..100.0)
-            peer.assertNoPublish()
         }
     }
 
     @Test
-    fun replacingEitherMemberOrClearingSelectionCancelsQueuedBroadcastsAndRequiresEnabling() = runBlocking {
-        withForwarder { forward, _, peer, now ->
+    fun deviceChangeAndStopCancelWorkAlreadyTakenByTheEncoder() = runBlocking {
+        val entering = CountDownLatch(1)
+        val continueEncoding = CountDownLatch(1)
+        withForwarder(encode = { broadcasts ->
+            entering.countDown()
+            check(continueEncoding.await(5, TimeUnit.SECONDS))
+            MqttPayload.encode(broadcasts)
+        }) { forward, _, peer, now ->
             val dual = MqttTargets(sc02 = FIRST, sm02 = SM02)
-            val replacedSc02 = dual.copy(sc02 = SECOND)
-            val replacedSm02 = replacedSc02.copy(sm02 = OTHER_SM02)
+            val replacement = dual.copy(sc02 = SECOND)
             forward.select(dual)
             forward.setEnabled(true, dual)
-            forward.offer(sm02Ad(SM02, now(), -70))
-            forward.select(replacedSc02)
-            forward.offer(ad(SECOND, now()))
-            assertFalse(forward.state.value.enabled)
+            forward.offer(ad(FIRST, now()))
+            try {
+                assertTrue(entering.await(5, TimeUnit.SECONDS))
+                forward.offer(sm02Ad(SM02, now(), -70))
+                forward.select(replacement)
+                forward.offer(ad(SECOND, now(), -99))
+                assertFalse(forward.state.value.enabled)
+            } finally {
+                continueEncoding.countDown()
+            }
+            peer.assertNoPublish()
+            assertEquals(2L, forward.sessionStats().cancelled)
+            assertEquals(0L, forward.sessionStats().submitted)
+            forward.setEnabled(true, replacement)
+            forward.offer(ad(SECOND, now(), -48))
+            assertEquals("-48", peer.readPublish().second.gatewayDevices().single().get("rssi").asString)
+            forward.stop()
+            forward.offer(ad(SECOND, now(), -49))
+            peer.assertNoPublish()
+            assertEquals(1L, forward.sessionStats().submitted)
+        }
+    }
+
+    @Test
+    fun clientOwnedPublishesAreAccountedForAfterStopAndUnreturnedCallbacksExpire() = runBlocking {
+        val callbacks = java.util.concurrent.LinkedBlockingQueue<(String?) -> Unit>()
+        withForwarder(
+            publish = { _, _, _, completion -> callbacks.add(completion) },
+            completionTimeoutMs = 300,
+        ) { forward, _, _, now ->
+            val selected = MqttTargets(sc02 = FIRST)
+            forward.select(selected)
+            forward.setEnabled(true, selected)
+            forward.offer(ad(FIRST, now()))
+            val complete = checkNotNull(callbacks.poll(5, TimeUnit.SECONDS))
+            forward.stop()
+            assertEquals(1, forward.sessionStats().inFlightMessages)
+            complete(null)
+            assertEquals(1L, forward.sessionStats().completedBroadcasts)
+            forward.setEnabled(true, selected)
+            forward.offer(ad(FIRST, now()))
+            val late = checkNotNull(callbacks.poll(5, TimeUnit.SECONDS))
+            withTimeout(5_000) { forward.state.first { it.stats.failed == 1L } }
+            late(null)
             assertEquals(0, forward.sessionStats().pending)
-            peer.assertNoPublish()
-            forward.setEnabled(true, replacedSc02)
-            forward.offer(ad(SECOND, now(), -47))
-            forward.select(replacedSm02)
-            forward.offer(sm02Ad(OTHER_SM02, now(), -78))
-            assertFalse(forward.state.value.enabled)
-            peer.assertNoPublish()
-            forward.setEnabled(true, replacedSm02)
-            val at = now()
-            forward.offer(ad(FIRST, at, -97))
-            forward.offer(sm02Ad(SM02, at, -98))
-            forward.offer(ad(SECOND, at, -48))
-            forward.offer(sm02Ad(OTHER_SM02, at, -79))
-            assertEquals(listOf("-48", "-79"), peer.readPublish().second.gatewayDevices().map { it.get("rssi").asString })
-            forward.offer(ad(SECOND, now()))
-            forward.select(MqttTargets(sc02 = SECOND))
-            forward.offer(ad(SECOND, now()))
-            forward.select(MqttTargets())
-            forward.setEnabled(true, MqttTargets())
-            assertFalse(forward.state.value.enabled)
-            peer.assertNoPublish()
+            assertEquals(1L, forward.sessionStats().completedBroadcasts)
+            assertEquals(1L, forward.sessionStats().failedBroadcasts)
         }
     }
 
@@ -360,10 +395,13 @@ class MqttForwarderTest {
             forward.select(dual)
             forward.setEnabled(true, dual)
             val before = now()
-            forward.offer(ad(FIRST, before))
             peer.close()
-            withTimeout(5_000) { forward.state.first { it.unavailable >= 1L || it.failed >= 1L } }
-            forward.offer(sm02Ad(SM02, now(), -98))
+            withTimeout(5_000) {
+                while (forward.sessionStats().unavailable == 0L) {
+                    forward.offer(sm02Ad(SM02, before, -98))
+                    kotlinx.coroutines.delay(10)
+                }
+            }
             broker.accept().use { newPeer ->
                 newPeer.connect()
                 newPeer.assertNoPublish()
@@ -372,8 +410,10 @@ class MqttForwarderTest {
                 val fresh = now()
                 forward.offer(ad(FIRST, fresh, -51))
                 forward.offer(sm02Ad(SM02, fresh, -52))
-                assertEquals(listOf("-51", "-52"),
-                    newPeer.readPublish().second.gatewayDevices().map { it.get("rssi").asString })
+                val first = newPeer.readPublish().second.gatewayDevices().map { it.get("rssi").asString }
+                val next = if (first.size == 2) emptyList() else
+                    newPeer.readPublish().second.gatewayDevices().map { it.get("rssi").asString }
+                assertEquals(listOf("-51", "-52"), first + next)
                 withTimeout(5_000) { forward.state.first { it.stats.completedBroadcasts == 2L } }
                 assertEquals(0, forward.sessionStats().pending)
                 assertTrue(forward.sessionStats().unavailable >= 2)
@@ -383,9 +423,14 @@ class MqttForwarderTest {
 
     @Test
     fun pacedDualDevicePipelineSubmitsEachBroadcastOnceAtThreeRates() = runBlocking {
-        val sc02Raw = bytes(SC02_SAMPLE)
-        val sm02Raw = bytes(SM02_SAMPLE)
+        val sc02Raw = bytes(SC02_SAMPLE).let { it.copyOf(it.advertisementLength()) }
+        val sm02Raw = bytes(SM02_SAMPLE).let { it.copyOf(it.advertisementLength()) }
+        val seconds = System.getenv("BLE_STRESS_SECONDS")?.toIntOrNull()?.coerceIn(1, 120) ?: 1
         for (rate in listOf(200, 400, 1000)) MqttTestBroker().use { broker ->
+            val count = seconds * rate
+            val random = Random(rate)
+            val directory = if (seconds > 1) temp.newFolder() else null
+            val recorder = directory?.let { RawRecorder(RawRecordingStore(it)) }
             val owner = CoroutineScope(coroutineContext + Job())
             val origin = System.nanoTime() - 1_000_000_000
             val clock = { System.nanoTime() - origin }
@@ -393,8 +438,23 @@ class MqttForwarderTest {
             val forward = MqttForwarder(owner, mqtt, elapsedNanos = clock, elapsedMillis = { clock() / 1_000_000 })
             val metrics = PacketMetrics()
             val pipeline = PacketPipeline(clock, metrics)
-            val scan = ScanSession(publishDiscoveryOnPacket = false).apply { setScanning(true) }
-            val worker = launch(Dispatchers.Default) { pipeline.run { ad, now -> scan.process(ad, now / 1_000_000).first } }
+            val scan = ScanSession(publishDiscoveryOnPacket = false).apply {
+                setScanning(true)
+                val now = clock() / 1_000_000
+                receive(Advertisement(FIRST, -55, now, now, sc02Raw))
+                receive(Advertisement(SM02, -66, now, now, sm02Raw))
+                select(FIRST, now)
+                select(SM02, now)
+                goTo(Screen.LIVE)
+            }
+            val worker = launch(Dispatchers.Default) {
+                pipeline.run(afterParse = { ad, end ->
+                    val now = end / 1_000_000
+                    scan.finishLiveProcessing(now)
+                    scan.publishLive(now, pipeline.queueStats().overflow, 0)
+                    if (scan.state.targets[ad.address]?.latest?.advertisement === ad) metrics.publishedToUi(ad, clock())
+                }) { ad, now -> scan.process(ad, now / 1_000_000).first }
+            }
             try {
                 mqtt.connect(MqttBroker.parse(broker.address)!!, "", "")
                 broker.accept().use { peer ->
@@ -404,48 +464,96 @@ class MqttForwarderTest {
                     forward.select(selection)
                     forward.setEnabled(true, selection)
                     val reader = async(Dispatchers.IO) {
-                        var received = 0
-                        while (received < rate) received += peer.readPublish().second.gatewayDevices().size
-                        received
+                        val received = BooleanArray(count + 1)
+                        var objects = 0
+                        while (objects < count) {
+                            val json = try {
+                                peer.readPublish().second
+                            } catch (_: SocketTimeoutException) {
+                                break
+                            }
+                            json.gatewayDevices().forEach { device ->
+                                val id = device.get("adv").asString.takeLast(8).toInt(16)
+                                check(id in 1..count && !received[id]) { "Unexpected Broker sequence $id" }
+                                received[id] = true
+                                objects++
+                            }
+                        }
+                        objects
                     }
+                    recorder?.let { assertTrue(it.start()) }
                     val started = clock()
                     val step = 1_000_000_000L / rate
-                    for (i in 1..rate) {
-                        val deadline = started + i * step
+                    for (i in 1..count) {
+                        val profile = if (seconds == 1) 0 else ((i - 1) / (rate * 10)) % 6
+                        val jitter = if (profile == 3) random.nextLong(step / 2) else 0L
+                        val offset = if (profile == 4) (i / 8) * 8 * step else i * step
+                        val deadline = started + offset + jitter
                         while (clock() < deadline) LockSupport.parkNanos(deadline - clock())
                         val at = clock()
-                        val sc02 = i % 2 == 1
-                        val packet = Advertisement(
-                            if (sc02) FIRST else SM02, -60, System.currentTimeMillis(), at / 1_000_000,
-                            if (sc02) sc02Raw else sm02Raw, i.toLong(), if (sc02) "SC02" else "SM02",
-                            scanTimestampNanos = at, callbackElapsedNanos = at,
+                        val sc02 = when (profile) {
+                            1 -> i % 8 != 0
+                            2 -> i % 8 == 0
+                            3 -> random.nextBoolean()
+                            else -> i % 2 == 1
+                        }
+                        val seen = if (profile == 5 && i % 17 == 0) at - 20_000_000 else at
+                        val raw = (if (sc02) sc02Raw else sm02Raw) + byteArrayOf(
+                            5, 0x26, (i shr 24).toByte(), (i shr 16).toByte(), (i shr 8).toByte(), i.toByte(),
                         )
-                        metrics.receive(packet)
-                        pipeline.offer(packet)
+                        val packet = Advertisement(
+                            if (sc02) FIRST else SM02, -60, System.currentTimeMillis(), seen / 1_000_000,
+                            raw, i.toLong(), if (sc02) "SC02" else "SM02",
+                            scanTimestampNanos = seen, callbackElapsedNanos = at,
+                        )
                         forward.offer(packet)
+                        metrics.receive(packet)
+                        pipeline.offer(packet, recorder?.receive(packet))
                     }
+                    val durationMs = (clock() - started) / 1_000_000
                     pipeline.close()
                     withTimeout(5_000) { worker.join() }
-                    val state = withTimeout(5_000) { forward.state.first { it.stats.completedBroadcasts == rate.toLong() } }
+                    recorder?.stop()
+                    val recovered = withTimeout(10_000) { reader.await() }
+                    val state = withTimeout(5_000) { forward.state.first { it.stats.pending == 0 } }
                     val rx = metrics.snapshot(clock())
                     val parseQueue = pipeline.queueStats()
                     val tx = state.stats
                     val delays = forward.latencySnapshot()
-                    println("DUAL rate=$rate input=${rx.received} enqueued=${parseQueue.enqueued} processed=${rx.processed} " +
-                        "parsePeak=${parseQueue.peak} parseWaitP95=${rx.session.queue?.p95Ms} parseP95=${rx.session.parse?.p95Ms} " +
+                    val recording = recorder?.let { withTimeout(10_000) { it.status.first { status -> !status.finishing } } }
+                    println("DUAL rate=$rate seconds=$seconds actualMs=$durationMs broker=$recovered recorded=${recording?.written} " +
+                        "recordDrops=${recording?.overflow} traceDrops=${recording?.traceDrops} outOfOrder=${rx.outOfOrder} input=${rx.received} enqueued=${parseQueue.enqueued} processed=${rx.processed} " +
+                        "parsePeak=${parseQueue.peak} PARSE_TOTAL=${rx.session.callbackToParse?.summary()} UI_STATE=${rx.session.ui?.summary()} " +
                         "overflow=${parseQueue.overflow} submittedAds=${tx.submittedBroadcasts} completedAds=${tx.completedBroadcasts} " +
                         "messages=${tx.completed} merged=${tx.merged} busy=${tx.busy} mqttPeak=${tx.peak} " +
                         delays.entries.joinToString(" ") { (phase, delay) ->
-                            "${phase.name}=P50:${delay?.p50Ms}/P95:${delay?.p95Ms}/max:${delay?.maxMs}"
+                            "${phase.name}=${delay?.summary()}"
                         })
-                    assertEquals(rate, withTimeout(5_000) { reader.await() })
-                    assertEquals(rate.toLong(), rx.statuses["SUCCESS"])
+                    assertEquals(count, recovered)
+                    assertEquals(count.toLong(), rx.statuses["SUCCESS"])
+                    assertEquals(count.toLong(), tx.submittedBroadcasts)
+                    if (recording != null) {
+                        assertTrue(recording.complete)
+                        assertEquals(count.toLong(), recording.written)
+                        val ids = mapOf("advertisement" to mutableSetOf<Int>(), "parse" to mutableSetOf())
+                        directory!!.walkTopDown().filter { it.name.startsWith("packets-") }.forEach { file ->
+                            file.useLines { lines -> lines.forEach { line ->
+                                val row = JsonParser.parseString(line).asJsonObject
+                                val id = row.get("appSequence").asInt
+                                check(id in 1..count && ids.getValue(row.get("type").asString).add(id)) {
+                                    "Unexpected recording sequence $id"
+                                }
+                            } }
+                        }
+                        ids.values.forEach { assertEquals(count, it.size) }
+                    }
                     assertEquals(0L, parseQueue.overflow)
                     assertEquals(0L, tx.failed)
                     assertEquals(0L, tx.skipped)
                 }
             } finally {
                 pipeline.close()
+                recorder?.close()
                 forward.stop()
                 mqtt.close()
                 owner.cancel()
@@ -453,8 +561,14 @@ class MqttForwarderTest {
         }
     }
 
+    private fun com.example.vs_sc.domain.Distribution.summary() =
+        "P50:$p50Ms/P95:$p95Ms/P99:$p99Ms/max:$maxMs"
+
     private suspend fun withForwarder(
         publish: ((String, ByteArray, MqttConnection, (String?) -> Unit) -> Boolean)? = null,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        encode: (List<MqttPayload.Broadcast>) -> String = MqttPayload::encode,
+        completionTimeoutMs: Long = 5_000,
         verify: suspend (MqttForwarder, MqttTestBroker, MqttTestBroker.Peer, () -> Long) -> Unit,
     ) {
         MqttTestBroker().use { broker ->
@@ -463,7 +577,8 @@ class MqttForwarderTest {
             val millis = { 1_000L + (System.nanoTime() - origin) / 1_000_000 }
             val endpoint = MqttBroker.parse(broker.address)!!
             val mqtt = MqttClientManager(owner, endpoint) { millis() * 1_000_000 }
-            val forward = MqttForwarder(owner, mqtt, publish = publish ?: mqtt::publish, elapsedMillis = millis)
+            val forward = MqttForwarder(owner, mqtt, dispatcher = dispatcher, publish = publish ?: mqtt::publish,
+                encode = encode, completionTimeoutMs = completionTimeoutMs, elapsedMillis = millis)
             try {
                 mqtt.connect(endpoint, "", "")
                 broker.accept().use { peer ->
@@ -486,7 +601,7 @@ class MqttForwarderTest {
             sm02Raw(11 to if (invalid) 0xFF else 72).copyOf(62))
 
     private suspend fun MqttTestBroker.Peer.readPublish(): Pair<String, String> {
-        val (header, body) = readPacket()
+        val (header, body) = readApplicationPacket()
         assertEquals(0x30, header) // PUBLISH, QoS 0, retain false.
         val message = DataInputStream(body.inputStream())
         return message.readUTF() to message.readBytes().toString(Charsets.UTF_8)

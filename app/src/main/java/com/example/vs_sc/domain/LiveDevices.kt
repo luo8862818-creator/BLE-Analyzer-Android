@@ -99,35 +99,27 @@ internal class LiveDevices {
         processingElapsed = seen
         val entry = entries.getOrPut(liveKey(type, packet.address)) { Entry(packet) }
         entry.received++
-        if (packet.observationNanos() < entry.latest.observationNanos()) return
+        if (packet.observationNanos < entry.latest.observationNanos) return
         entry.latest = packet
         entry.seenSinceStart = true
         entry.issue = if (result.status == PacketStatus.NO_DATA) null else result.errors.firstOrNull()
+        entry.fields.clear()
+        entry.protocol = result.protocol
 
         if (result.isTelemetry && (result.status == PacketStatus.SUCCESS || result.status == PacketStatus.PARTIAL)) {
-            if (entry.protocol != result.protocol) {
-                entry.protocol = result.protocol
-                if (type == "SC02" && entry.protocol == 2) {
-                    entry.fields.remove("电压")
-                    entry.fields.remove("运行时间百分比")
-                }
-            }
-            if (type == "SM02") {
-                when (result.fields.firstOrNull { it.name == "工作模式" }?.value) {
-                    "仓储模式" -> entry.fields.remove("HRV 数据质量")
-                    "性能模式", "省电模式" -> entry.fields.remove("电压")
-                }
-            }
             for (field in result.fields) {
-                if (field.status == FieldStatus.MISSING) continue
                 entry.fields[field.name] = LiveReading(field, seen)
-                entry.lastDataMillis = packet.receivedAtMillis
             }
+            if (result.status == PacketStatus.SUCCESS) entry.lastDataMillis = packet.receivedAtMillis
             if (type == "SC02") recordTelemetryEvents(entry, packet, result)
         }
         if (type == "SC02" && result.format == BroadcastFormat.ALARM && result.status == PacketStatus.SUCCESS) {
             recordAlarm(entry, packet, result)
         }
+    }
+
+    fun remove(key: LiveDeviceKey) {
+        entries.remove(key)
     }
 
     fun stats(now: Long, overflow: Long, received: Long): LiveStats {
@@ -142,7 +134,11 @@ internal class LiveDevices {
     }
 
     fun scanningStopped() {
-        entries.values.forEach { it.seenSinceStart = false }
+        entries.values.forEach {
+            it.seenSinceStart = false
+            it.fields.clear()
+            it.snapshot = null
+        }
     }
 
     fun snapshot(now: Long, scanning: Boolean): List<LiveDevice> = entries.map { (key, entry) ->
@@ -229,6 +225,3 @@ internal class LiveDevices {
         val alarmTypes = setOf("跌倒", "趴卧", "睡醒", "起床")
     }
 }
-
-private fun Advertisement.observationNanos() =
-    scanTimestampNanos.takeIf { it in 1..callbackElapsedNanos } ?: callbackElapsedNanos

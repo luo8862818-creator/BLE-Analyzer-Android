@@ -95,13 +95,17 @@ class MqttBrokerInstrumentedTest {
                 forward.offer(packet(first))
                 forward.offer(Advertisement(sm02, -63, System.currentTimeMillis(), SystemClock.elapsedRealtime(), sm02Bytes))
             }
-            val (topic, message) = withTimeout(5_000) { messages.receive() }
-            assertEquals(DEFAULT_MQTT_TOPIC, topic)
-            val devices = JSONObject(message.payload.toString(Charsets.UTF_8)).getJSONArray("device")
-            assertEquals(2, devices.length())
-            assertEquals(first.lowercase(Locale.ROOT), devices.getJSONObject(0).getString("mac"))
-            assertEquals(sm02.lowercase(Locale.ROOT), devices.getJSONObject(1).getString("mac"))
-            assertEquals(sm02Bytes.compactHex(), devices.getJSONObject(1).getString("adv"))
+            val dual = mutableListOf<JSONObject>()
+            withTimeout(5_000) {
+                while (dual.size < 2) {
+                    val (topic, message) = messages.receive()
+                    assertEquals(DEFAULT_MQTT_TOPIC, topic)
+                    val devices = JSONObject(message.payload.toString(Charsets.UTF_8)).getJSONArray("device")
+                    for (index in 0 until devices.length()) dual.add(devices.getJSONObject(index))
+                }
+            }
+            assertEquals(listOf(first.lowercase(Locale.ROOT), sm02.lowercase(Locale.ROOT)), dual.map { it.getString("mac") })
+            assertEquals(sm02Bytes.compactHex(), dual[1].getString("adv"))
             assertNull(withTimeoutOrNull(300) { messages.receive() })
         } finally {
             withContext(Dispatchers.Main) { mqtt.close() }

@@ -29,11 +29,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -43,6 +45,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.vs_sc.data.protocol.FieldStatus
+import com.example.vs_sc.data.ble.Advertisement
 import com.example.vs_sc.data.protocol.Sm02Decoder
 import com.example.vs_sc.data.protocol.Sm02Series
 import com.example.vs_sc.domain.AnalyzerState
@@ -55,7 +58,6 @@ import com.example.vs_sc.domain.LiveStats
 import com.example.vs_sc.domain.Sm02StreamSnapshot
 import com.example.vs_sc.domain.WAVEFORM_GAP
 import com.example.vs_sc.domain.Waveform
-import com.example.vs_sc.domain.liveKey
 
 private val blue = Color(0xFF006BC7)
 private val green = Color(0xFF087843)
@@ -69,6 +71,7 @@ private enum class LiveFilter(val label: String, val type: String?) {
 
 private data class Metric(val name: String, val icon: Mark, val label: String = name, val tint: Color = blue)
 private data class DisplayReading(val value: String = "--", val note: String? = null)
+private class DrawnBroadcast(var advertisement: Advertisement? = null)
 
 private val sc02Metrics = listOf(
     Metric("温度", Mark.Thermometer), Metric("湿度", Mark.Drop),
@@ -93,11 +96,12 @@ internal fun LiveDashboard(
     waveform: (String, Boolean) -> Unit,
     debug: (LiveDeviceKey) -> Unit,
     acknowledge: (LiveDeviceKey, Long) -> Unit,
+    onDrawn: (Advertisement) -> Unit = {},
 ) {
     var filter by rememberSaveable { mutableStateOf(LiveFilter.ALL) }
-    val selected = state.target?.device?.let { liveKey(it.type, it.address) }
-    val visible = state.liveDevices.filter { filter.type == null || it.key.type == filter.type }
-        .sortedWith(compareBy({ it.key != selected }, { it.key.type }, { it.key.address }))
+    val activeFilter = if (state.targets.size == 2) filter else LiveFilter.ALL
+    val selected = state.targets.values.filter { activeFilter.type == null || it.device.type == activeFilter.type }
+        .sortedBy { it.device.type }
     BoxWithConstraints(Modifier.fillMaxSize().background(page)) {
         val singleColumn = maxWidth < 320.dp || LocalDensity.current.fontScale > 1.3f
         LazyColumn(
@@ -106,29 +110,31 @@ internal fun LiveDashboard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item("reception") { ReceptionSummary(state) }
-            item("filters") {
+            if (state.targets.size == 2) item("filters") {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     LiveFilter.entries.forEach { mode ->
                         FilterChip(selected = filter == mode, onClick = { filter = mode }, label = { Text(mode.label) })
                     }
                 }
             }
-            if (visible.isEmpty()) item("empty") {
+            if (state.targets.isEmpty()) item("empty") {
                 Panel {
-                    Text(
-                        if (state.scanning) "等待${filter.type?.let { " $it " } ?: " "}设备广播" else "暂未收到设备广播",
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (!state.scanning) Button(onScan, Modifier.padding(top = 6.dp)) { Text("开始扫描") }
+                    Text("请在设备列表选择要监控的设备", fontWeight = FontWeight.SemiBold)
                 }
             }
-            items(visible, key = { "${it.key.type}/${it.key.address}" }) { device ->
-                val address = device.key.address
-                DeviceCard(
+            items(selected, key = { it.device.address }) { target ->
+                val address = target.device.address
+                val device = state.liveDevices.firstOrNull { it.key.address.equals(address, ignoreCase = true) }
+                if (device == null) Panel {
+                    Text("${target.device.type} · $address", fontWeight = FontWeight.SemiBold)
+                    Text(if (state.scanning) "等待所选设备的新广播" else "扫描已停止")
+                    if (!state.scanning) Button(onScan) { Text("开始扫描") }
+                    TextButton({ debug(LiveDeviceKey(target.device.type, address)) }) { Text("协议调试") }
+                } else DeviceCard(
                     device, state.liveElapsedMillis, singleColumn,
                     streams[address].takeIf { device.key.type == "SM02" },
                     { connect(address) }, { disconnect(address) },
-                    { waveform(address, it) }, { debug(device.key) }, { acknowledge(device.key, it) },
+                    { waveform(address, it) }, { debug(device.key) }, { acknowledge(device.key, it) }, onDrawn,
                 )
             }
         }
@@ -178,13 +184,21 @@ private fun DeviceCard(
     waveform: (Boolean) -> Unit,
     debug: () -> Unit,
     acknowledge: (Long) -> Unit,
+    onDrawn: (Advertisement) -> Unit,
 ) {
     val sc02 = device.key.type == "SC02"
     val accent = if (sc02) blue else green
     val colors = MaterialTheme.colorScheme
     fun read(name: String) = reading(device, stream, name, now)
+    val drawn = remember { DrawnBroadcast() }
     Surface(
-        Modifier.fillMaxWidth(), color = colors.surface, shape = RoundedCornerShape(17.dp), shadowElevation = 2.dp,
+        Modifier.fillMaxWidth().drawWithContent {
+            drawContent()
+            if (device.reception == BroadcastReception.RECEIVING && drawn.advertisement !== device.latest) {
+                drawn.advertisement = device.latest
+                onDrawn(device.latest)
+            }
+        }, color = colors.surface, shape = RoundedCornerShape(17.dp), shadowElevation = 2.dp,
         border = BorderStroke(1.dp, Color(0xFFE1EBF5)),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -279,10 +293,28 @@ private fun reading(device: LiveDevice, stream: Sm02StreamSnapshot?, name: Strin
         return from(connected.reading.value, connected.reading.status,
             if (lowQuality) "连接信号偏低（<55）" else null)
     }
-    if (broadcast == null) return DisplayReading(note = "未接收数据")
     if (device.reception == BroadcastReception.STOPPED) return DisplayReading(note = "扫描已停止")
+    if (broadcast == null) {
+        return DisplayReading(note = if (name == "BCG 信号质量") "质量字段缺失" else "未接收数据")
+    }
     if (now - broadcast.elapsedMillis >= LIVE_FIELD_TIMEOUT_MS) return DisplayReading(note = "数据超时")
     val field = broadcast.field
+    if (name == "BCG 信号质量") return when (field.status) {
+        FieldStatus.MISSING -> DisplayReading(note = "质量字段缺失")
+        FieldStatus.VALID -> DisplayReading(
+            field.value ?: "--",
+            if (field.assessment != null) "低于门限 ${Sm02Decoder.DEFAULT_QUALITY_THRESHOLD}"
+            else "达到门限 ${Sm02Decoder.DEFAULT_QUALITY_THRESHOLD}",
+        )
+        else -> DisplayReading(note = "信号质量无效")
+    }
+    if (device.key.type == "SM02" && name in listOf("心率", "呼吸率")) {
+        when (device.fields["BCG 信号质量"]?.field?.status) {
+            null, FieldStatus.MISSING -> return DisplayReading(note = "质量字段缺失")
+            FieldStatus.VALID -> Unit
+            else -> return DisplayReading(note = "信号质量无效")
+        }
+    }
     val unusableHrv = field.assessment == "在离位状态为未知或无人，HRV 不适用"
     val note = when {
         field.assessment?.contains("低于默认门限") == true -> "信号质量偏低（<${Sm02Decoder.DEFAULT_QUALITY_THRESHOLD}）"
